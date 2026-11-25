@@ -25,12 +25,16 @@ def main() -> int:
 def generate_icons(repo_root: Path) -> list[Path]:
     image_module = _load_pillow()
     Image = image_module
-    source = repo_root / "icon.png"
+    source = repo_root / "assets" / "icon.png"
     if not source.exists():
-        raise MissingIconError(f"Missing icon source: {source}")
+        legacy_source = repo_root / "icon.png"
+        if legacy_source.exists():
+            source = legacy_source
+        else:
+            raise MissingIconError(f"Missing icon source: {source}")
 
-    icons_dir = repo_root / "desktop" / "assets" / "icons"
-    public_dir = repo_root / "desktop" / "public"
+    icons_dir = repo_root / "assets" / "icons"
+    public_dir = repo_root / "assets" / "public"
     icons_dir.mkdir(parents=True, exist_ok=True)
     public_dir.mkdir(parents=True, exist_ok=True)
 

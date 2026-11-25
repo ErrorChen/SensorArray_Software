@@ -41,19 +41,19 @@ Do not use Serial as a hidden applied-event source for a BLE PASS.
 
 ## Software gates
 
-Run from the repository root using the repository virtual environment:
+Run directly from the repository root using the repository virtual environment and root `npm` scripts:
 
-```powershell
-.\.venv\Scripts\python.exe -m compileall src tests scripts
-.\.venv\Scripts\python.exe -m pytest -q
+```bash
+./.venv/bin/python -m compileall backend tests/python scripts
+./.venv/bin/python -m ruff check .
+./.venv/bin/python -m pytest -q
 
-cd desktop
-npm.cmd install
-npm.cmd run typecheck
-npm.cmd run lint
-npm.cmd run test
-npm.cmd run build
-npm.cmd run test:e2e
+npm install
+npm run typecheck
+npm run lint
+npm test
+npm run build
+npm run test:e2e
 ```
 
 Report the command, exit code, and test count for every gate. If installation
@@ -357,19 +357,19 @@ partial heterogeneous subset as full stress PASS.
 
 ## Hardware test entry points
 
-Build the desktop application first, then run each real-hardware phase from
-`desktop/` with the real serial port in `SENSORARRAY_HIL_SERIAL_PORT`:
+Build the desktop application first, then run each real-hardware phase from the
+repository root with the real serial port in `SENSORARRAY_HIL_SERIAL_PORT`:
 
 ```text
-node hardware-e2e/runHardwareHil.mjs --phase=serial-wire
-node hardware-e2e/runHardwareHil.mjs --phase=serial
-node hardware-e2e/runHardwareHil.mjs --phase=serial-switching
-node hardware-e2e/runHardwareHil.mjs --phase=lifecycle
-node hardware-e2e/runHardwareHil.mjs --phase=gui-stress
-node hardware-e2e/runHardwareHil.mjs --phase=ble
-node hardware-e2e/runHardwareHil.mjs --phase=ble-reconnect
-node hardware-e2e/runHardwareHil.mjs --phase=mixed
-node hardware-e2e/runHardwareHil.mjs --phase=wifi
+node tests/hil/runHardwareHil.mjs --phase=serial-wire
+node tests/hil/runHardwareHil.mjs --phase=serial
+node tests/hil/runHardwareHil.mjs --phase=serial-switching
+node tests/hil/runHardwareHil.mjs --phase=lifecycle
+node tests/hil/runHardwareHil.mjs --phase=gui-stress
+node tests/hil/runHardwareHil.mjs --phase=ble
+node tests/hil/runHardwareHil.mjs --phase=ble-reconnect
+node tests/hil/runHardwareHil.mjs --phase=mixed
+node tests/hil/runHardwareHil.mjs --phase=wifi
 ```
 
 `serial` includes the 450-second recorder endurance interval and the four
@@ -399,8 +399,6 @@ For packaging:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\package_windows.ps1
-
-cd desktop
 npm.cmd run test:packaged
 ```
 

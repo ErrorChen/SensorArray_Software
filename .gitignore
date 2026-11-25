@@ -24,14 +24,15 @@ dist-backend/
 *.log
 *.tmp
 
-# Desktop frontend dependencies and build outputs
-/desktop/node_modules/
-/desktop/dist/
-/desktop/dist-electron/
-/desktop/release/
-/desktop/.vite/
-/desktop/.eslintcache
-/desktop/.vitest/
+# Frontend & Electron dependencies and build outputs
+/node_modules/
+/dist/
+/dist-electron/
+/release/
+/.vite/
+/frontend/.vite/
+/.eslintcache
+/.vitest/
 
 # Local GUI acceptance screenshots, Playwright reports, traces and videos
 /validation_artifacts/

@@ -3,17 +3,27 @@
 ## Ownership
 
 ```text
-desktop/electron      Electron lifecycle, backend child process, preload, dialogs
-desktop/src           React controls, typed REST/WebSocket state, ECharts
-src/sensorarray_backend
-  api/                FastAPI routes and WebSocket endpoint
-  core/               runtime wrapper, snapshots, colour policy, history view
-src/sensorarray_app
-  domain/             typed frames, row profiles, battery and rail telemetry
-  protocol/           C/V/R, mixed M/MR/K, text logs, BLE fragments, legacy plugins
-  transport/          Serial, BLE notify, Wi-Fi UDP, Replay, discovery
-  store/              matrix/domain caches, history, logs, telemetry, statistics
-  services/           command transactions and discovery
+package.json          Root npm scripts, Vite/Vitest/Playwright/Electron-Builder configs
+assets/               Master icon.png, generated Electron/Windows icons/, and Vite public/
+electron/             Electron lifecycle, backend child process, CJS preload, dialogs
+frontend/             React controls, typed REST/WebSocket state, ECharts, modular styles/
+backend/
+  sensorarray_backend/
+    api/              FastAPI routes and WebSocket endpoint
+    core/             Modular runtime mixins, session_data/ codecs, snapshots, colour policy
+  sensorarray_app/
+    app/              Runtime composition, lifecycle event handlers, baseline & frame handlers
+    domain/           Typed frame, status, row-profile, battery and rail telemetry models
+    protocol/         C/V/R, mixed M/MR/K, modular text-log decoders, BLE fragments, legacy plugins
+    transport/        Serial, BLE notify, Wi-Fi UDP, Replay, discovery
+    store/            Modular matrix/domain caches & gates, history, logs, telemetry, statistics
+    services/         Modular command transactions, synchronizer, recording, export, discovery
+tests/
+  python/             Python pytest unit & integration suites
+  frontend/           Frontend Vitest component & state unit suites
+  e2e/                Playwright Electron Replay E2E & packaged smoke suites
+  hil/                Modular real-hardware Electron HIL runner & phase suites
+  fixtures/           Authoritative firmware & legacy protocol fixtures
 ```
 
 Firmware owns production wire syntax and physical acquisition. Python owns

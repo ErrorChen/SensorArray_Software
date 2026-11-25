@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "backend"))
 
 from sensorarray_app.constants import CAP_INVALID_SENTINEL  # noqa: E402
 from sensorarray_app.protocol.crc import crc32_reflected  # noqa: E402

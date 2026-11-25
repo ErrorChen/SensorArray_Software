@@ -15,19 +15,19 @@ $ErrorActionPreference = 'Stop'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = (Resolve-Path (Join-Path $ScriptDir '..')).Path
-$DesktopDir = Join-Path $RootDir 'desktop'
+$DesktopDir = $RootDir
 $BuildDir = Join-Path $RootDir 'build'
 $LogDir = Join-Path $BuildDir 'package-logs'
 $VenvDir = Join-Path $RootDir '.venv'
 $VenvPython = Join-Path $VenvDir 'Scripts\python.exe'
 $VenvPip = Join-Path $VenvDir 'Scripts\pip.exe'
-$SrcDir = Join-Path $RootDir 'src'
-$TestsDir = Join-Path $RootDir 'tests'
+$SrcDir = Join-Path $RootDir 'backend'
+$TestsDir = Join-Path $RootDir 'tests\python'
 $DistBackendDir = Join-Path $RootDir 'dist-backend'
 $BackendBundleDir = Join-Path $DistBackendDir 'SensorArrayBackend'
 $BackendExe = Join-Path $BackendBundleDir 'SensorArrayBackend.exe'
 $PyInstallerWorkDir = Join-Path $BuildDir 'pyinstaller'
-$ReleaseDir = Join-Path $DesktopDir 'release'
+$ReleaseDir = Join-Path $RootDir 'release'
 $GenerateIconsScript = Join-Path $ScriptDir 'generate_icons.py'
 
 $WinCodeSignVersion = '2.6.0'
@@ -334,8 +334,8 @@ function Run-PyChecks {
     if ($SkipTests) { Warn 'Skipping Python checks.'; return }
     Step 'Run Python checks'
     $t = @()
-    if (Test-Path $SrcDir) { $t += 'src' }
-    if (Test-Path $TestsDir) { $t += 'tests' }
+    if (Test-Path $SrcDir) { $t += 'backend' }
+    if (Test-Path $TestsDir) { $t += 'tests\python' }
     if (Test-Path $ScriptDir) { $t += 'scripts' }
     Invoke-Cmd -Exe $VenvPython -ArgList (@('-m','compileall') + $t) -Cwd $RootDir | Out-Null
     Invoke-Cmd -Exe $VenvPython -ArgList @('-m','pytest') -Cwd $RootDir | Out-Null
@@ -347,7 +347,7 @@ function Build-Backend {
     $entry = Join-Path $SrcDir 'sensorarray_backend\__main__.py'
     NeedFile $entry 'Backend entry point is missing.'
     $a = @('-m','PyInstaller','--noconfirm','--clean','--onedir','--name','SensorArrayBackend','--distpath',$DistBackendDir,'--workpath',(Join-Path $PyInstallerWorkDir 'SensorArrayBackend'),'--specpath',$PyInstallerWorkDir,'--paths',$SrcDir,'--collect-all','sensorarray_backend','--collect-all','sensorarray_app','--collect-submodules','serial','--collect-submodules','bleak','--collect-submodules','websockets','--collect-submodules','uvicorn')
-    $ico = Join-Path $DesktopDir 'assets\icons\sensorarray-icon.ico'
+    $ico = Join-Path $RootDir 'assets\icons\sensorarray-icon.ico'
     if (Test-Path $ico) { $a += @('--icon',$ico) }
     $a += $entry
     Invoke-Cmd -Exe $VenvPython -ArgList $a -Cwd $RootDir | Out-Null

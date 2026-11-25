@@ -1,268 +1,390 @@
-# SensorArray Desktop Host
+# SensorArray Desktop Host / SensorArray 桌面端上位机
 
-SensorArray Desktop Host is the Electron/React/FastAPI application for the
-SensorArray 8x8 measurement matrix. It preserves the existing capacitance path
-and adds two ways to select the measurement quantity:
+**[English](#english-documentation) | [简体中文](#中文文档) | [Changelog / 版本迭代记录](CHANGELOG.md)**
 
-- `MODE=CAP|VOLT|RES` is the backwards-compatible quick action that sets all
-  eight row modes at one frame boundary.
-- `ROWMODES=<8 characters>` atomically applies an eight-row profile, where
-  `C`, `V`, and `R` mean capacitance, voltage, and resistance.
+---
 
-For example, `ROWMODES=RVVCCVVR` configures S1/S8 as RES, S2/S3/S6/S7 as
-VOLT, and S4/S5 as CAP. A homogeneous saved eight-row profile continues to use
-the established single-quantity frame families. Firmware `8045e9e9` also emits
-the atomic `M/MR/K` family for mixed-row acquisition. The host accepts a
-homogeneous active prefix in an `M` frame and does not invent a heterogeneity
-requirement that is absent from the wire contract.
+<a id="english-documentation"></a>
 
-Serial, Bluetooth LE, Wi-Fi UDP, and Replay all feed the same content-routed
-protocol layer, typed command/domain state, stores, WebSocket snapshot, and
-React UI. Replay validates that software path; it is not evidence that a real
-Serial, BLE, or Wi-Fi link passed.
+## English Documentation
 
-## Firmware authority and compatibility status
+### 1. Overview
 
-The sibling [SensorArray firmware repository](https://github.com/ErrorChen/SensorArray)
-is authoritative for production wire bytes. Formatter and command code plus
-their tests outrank copied host fixtures and prose.
+**SensorArray Desktop Host** (`v2.0.0`) is a cross-layer desktop instrumentation host built with **Electron**, **React + TypeScript + ECharts**, and a local **Python FastAPI** sidecar for the **SensorArray 8×8 multi-modal measurement matrix**.
 
-This host upgrade targets exact firmware commit
-`8045e9e9ec9599533c52c15dfcb6002f79fd15f1`, which provides:
+It supports homogeneous and per-row heterogeneous acquisition across three physical quantities:
+- **Capacitance (`CAP`)** — `pF` (with 33 pF hardware circuit offset compensation, user per-cell offsets, 2 s median baseline capture, and `ΔC/C0 %` relative mode)
+- **Voltage (`VOLT`)** — `V` (signed integer microvolts `scale=-6`, packed `PGA` gain/bypass diagnostics, and boot-matched VSS-relative derivation)
+- **Resistance (`RES`)** — `Ω` (integer milliohms `scale=-3` and packed `PGA` diagnostics)
 
-- `ROWMODES?`, `ROWMODES=...`, `RMACK`, `RMAPP`, and `RMERR`;
-- heterogeneous `M/MR/K` measurement frames;
-- `MAPP` and `RMAPP` publication on BLE LOG `FF30`;
-- automatic internal ADS analogue rail-span telemetry.
+Two independent, strictly correlated command transactions configure measurement modes:
+- **`MODE=CAP|VOLT|RES`** — Quick action that atomically switches all 8 rows at a verified firmware frame boundary (`MACK` → `MAPP` / `MERR`).
+- **`ROWMODES=<8 chars>`** — Atomic 8-row profile configuration using `C`, `V`, and `R` (e.g., `ROWMODES=RVVCCVVR` sets `S1/S8=RES`, `S2/S3/S6/S7=VOLT`, `S4/S5=CAP` via `RMACK` → `RMAPP` / `RMERR`).
 
-The Python mixed assembler and Replay fixtures follow the exact formatter in
-`main/output/sensorarrayTextProtocol.c`: short identity keys
-`rgen/rrid/pgen/prid`, `MR,s=...,m=CAP|VOLT|RES`, comma-separated `D=` values, and CRC
-over the exact `M` and `MR` lines including LF.
+All four transports — **USB Serial**, **Bluetooth LE (`00FF` / `FF10..FF30`)**, **Wi-Fi UDP (`3333..3335`)**, and **Offline Replay** — feed the exact same content-routed Python protocol layer, typed domain stores, authoritative colour-scaling snapshot, and React UI.
 
-Firmware `8045e9e9` completes both heterogeneous and homogeneous
-`ROWMODES=CCCCCCCC|VVVVVVVV|RRRRRRRR` through strict `RMACK` followed by one
-terminal `RMAPP` or `RMERR`. Data frames are never used as an applied-event
-substitute; request-ID correlation remains mandatory.
+---
 
-See [measurement protocol compatibility notes](docs/measurement-protocol.md)
-for the exact target schema and the firmware evidence boundary.
+### 2. Repository Structure
 
-## Protocol summary
-
-Existing homogeneous formats remain supported:
-
-- CAP: `C` header, `D` chunks, and `K` CRC trailer.
-- VOLT: `V` header, `D` value/error chunks, `P` PGA chunks, and `K`.
-- RES: `R` header, `D` value/error chunks, `P` PGA chunks, and `K`.
-
-VOLT data is signed integer microvolts (`unit=V,scale=-6`); RES data is
-integer milliohms (`unit=ohm,scale=-3`). `Xhh` carries a firmware cell error
-and is never converted to zero. `PGA=00` means verified bypass.
-
-Mode and row-profile transactions are independent and strict:
+All `npm` scripts and Python tooling live directly at the repository root `/` (no nested `desktop/` wrapper), and source/test files are organized by responsibility, with every module kept modular and under 500–700 lines:
 
 ```text
-MODE=RES
-MACK,id=41,old=CAP,new=RES,state=accepted
-MAPP,id=41,gen=7,old=CAP,new=RES,seq=120,state=applied,...
-
-ROWMODES=RVVCCVVR
-RMACK,id=62,old=CCCCCCCC,new=RVVCCVVR,state=accepted
-RMAPP,id=62,gen=11,seq=201,profile=RVVCCVVR,state=applied
+SensorArray_Software/
+├── package.json                 # Root npm scripts, dependencies & electron-builder config
+├── pyproject.toml               # Python package, pytest & ruff configuration
+├── main.py                      # Standalone Python backend CLI launcher
+├── tsconfig*.json               # TypeScript configs (frontend, electron, e2e)
+├── vite.config.ts               # Vite bundler config (frontend -> dist/)
+├── vitest.config.ts             # Vitest unit test runner config
+├── eslint.config.js             # ESLint v9 flat config
+├── playwright.config.ts         # Playwright Electron Replay GUI E2E config
+├── CHANGELOG.md                 # Bilingual version & iteration changelog
+│
+├── assets/                      # Unified static & brand assets
+│   ├── icon.png                 # Master high-resolution application icon
+│   ├── icons/                   # Generated Electron/Windows ICO & multi-size PNGs
+│   └── public/                  # Vite static web icons (favicon.ico, icon-192/512.png)
+│
+├── backend/                     # Python backend & core sensor-array engine
+│   ├── sensorarray_app/         # Transport, protocol, domain, stores & services
+│   │   ├── app/                 # SensorArrayRuntime + lifecycle & baseline/frame mixins
+│   │   ├── domain/              # Typed frames, status/command events, CAP/VOLT/RES, telemetry
+│   │   ├── protocol/            # ProtocolRegistry, C/V/R, mixed M/MR/K, modular log decoders
+│   │   ├── services/            # Strict command transactions, synchronizer, recorder, discovery
+│   │   ├── store/               # Domain-isolated MatrixStore & gates, history, raw log, telemetry
+│   │   └── transport/           # Serial, BLE, Wi-Fi UDP, Replay, session & envelope
+│   └── sensorarray_backend/     # FastAPI HTTP/WebSocket server & snapshot layer
+│       ├── api/                 # REST routers (transport, measurement, rows, setup, I/O, WS)
+│       └── core/                # Modular BackendRuntime mixins, session_data/ V3 codecs, snapshot
+│
+├── electron/                    # Electron host process, CJS preload bridge & sidecar manager
+│   ├── main.ts                  # Window lifecycle, file/save-path dialogs & screenshot IPC
+│   ├── preload.cts              # CommonJS preload bridge (window.sensorarrayDesktop)
+│   ├── backendProcess.ts        # Dynamic port probing (8888..8988) & /health supervision
+│   ├── backendPortPolicy.ts     # Candidate loopback port policy
+│   └── devLauncher.cjs          # Local development Electron launcher
+│
+├── frontend/                    # React + TypeScript + ECharts renderer UI
+│   ├── index.html               # Vite HTML entry
+│   ├── main.tsx                 # React root mount
+│   ├── App.tsx                  # Decoupled ingest/presentation state & split-pane workspace
+│   ├── api/                     # Typed HTTP & WebSocket clients + backend contract types
+│   ├── components/              # Heatmap, TrendGrid, SetupPanel, AdvancedPanel, CommandPanel, LogPanel, StatusBar
+│   ├── state/                   # Store projections, setup profile migration, log & layout helpers
+│   └── styles/                  # Modular CSS (app.css -> base, layout, charts, controls, consoles)
+│
+├── tests/                       # Unified test suites grouped by kind
+│   ├── python/                  # Python pytest unit & integration tests
+│   ├── frontend/                # Frontend Vitest component & state unit tests
+│   ├── e2e/                     # Real Electron + Python sidecar Playwright Replay GUI E2E
+│   ├── hil/                     # Modular real-hardware Electron HIL runner & test phases
+│   └── fixtures/                # Firmware-reference & legacy protocol fixtures
+│
+├── docs/                        # Detailed architecture, protocol, desktop & validation docs
+└── scripts/                     # Icon generator (generate_icons.py) & Windows packager (package_windows.ps1)
 ```
 
-`MACK` and `RMACK` mean queued/accepted only. The host keeps the last applied
-state until the matching `MAPP` or `RMAPP` supplies the generation and frame
-boundary. A wrong-ID applied event is rejected. A data frame never completes a
-pending transaction; timeout or `MERR`/`RMERR` exposes an error without
-fabricating application.
+---
 
-On BLE the existing single client subscribes once to CTRL TX `FF11`, DATA
-`FF20`, and LOG `FF30`. Fragment reassembly precedes content routing. `MACK` or
-`RMACK` may arrive through `FF11`; `MAPP` or `RMAPP` must arrive through
-`FF30`, then traverse `BleTransport -> BleFragmentReassembler ->
-ProtocolRegistry -> TextLogProtocol -> CommandService`. There is no second BLE
-client, duplicate `FF30` subscription, UI-side parser, or data-frame shortcut.
+### 3. System Architecture & Data Flow
 
-## Install and run
+```text
+Serial / BLE (FF11, FF20, FF30) / Wi-Fi UDP / Replay
+                        │
+                        ▼
+       Transport Envelope + BLE Reassembler
+                        │
+                        ▼
+                ProtocolRegistry
+      ┌─────────────────┼─────────────────┐
+      ▼                 ▼                 ▼
+ C/V/R Parser    Mixed M/MR/K     TextLogProtocol
+                 Frame Parser   (Logs, Telemetry, TX)
+      └─────────────────┼─────────────────┘
+                        ▼
+  CommandService + MatrixStore + HistoryStore + TelemetryStore
+                        │
+                        ▼
+    BackendRuntime Snapshot + Authoritative Colour Ranges
+                        │
+                 FastAPI REST + WS
+                        │
+                        ▼
+        React UI + Single Physical Nx8 ECharts Heatmap
+```
 
-Use the repository virtual environment for Python and the system Node.js/npm
-installation for Electron:
+Key architectural invariants:
+- **Firmware Wire Authority:** Targets sibling firmware [`SensorArray`](https://github.com/ErrorChen/SensorArray) commit `8045e9e9ec9599533c52c15dfcb6002f79fd15f1`.
+- **Strict Command Correlation:** `MACK` / `RMACK` only mark a request `accepted`. Applied modes/profiles update **only** on matching `MAPP` / `RMAPP` with correlated `requestId`, `generation`, and boundary `seq`. Data frames never fabricate command completion.
+- **Single BLE Client:** Subscribes once to `FF11` (CTRL TX), `FF20` (DATA), and `FF30` (LOG). Fragment reassembly precedes `ProtocolRegistry` routing.
+- **Domain-Isolated Caches & Colour Scales:** `MatrixStore` maintains separate `CAP`, `VOLT`, and `RES` 8×8 value caches and active geometry `ROWS=1..8`. Backend publishes independent ranges for `cap_absolute`, `cap_delta`, `voltage`, and `resistance` using only active, finite, valid, fresh, non-error cells.
+- **Decoupled Ingest & Presentation:** High-rate acquisition and lossless scientific disk recording are never throttled by UI frame rendering (`requestAnimationFrame` coalescing).
 
+---
+
+### 4. Quick Start & Development
+
+#### Prerequisites
+- **Python** `>= 3.11` (virtual environment in `.venv`)
+- **Node.js** `>= 20` & **npm**
+
+#### 1) Install Dependencies (from Repository Root)
+
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+./.venv/bin/python -m pip install -e ".[dev]"
+npm install
+```
+
+**Windows (PowerShell):**
 ```powershell
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-
-cd desktop
 npm.cmd install
-npm.cmd run desktop
 ```
 
-Electron starts the Python backend sidecar, probes loopback ports `8888`
-through `8988`, waits for `GET /health`, and supplies the selected backend URL
-through the preload bridge. Backend-only development remains available:
+#### 2) Launch the Desktop Application
 
-```powershell
-.\.venv\Scripts\python.exe -m sensorarray_backend --host 127.0.0.1 --port 8888
+```bash
+npm run desktop
 ```
 
-## Architecture
+Electron compiles the main/preload bundle, starts Vite on `127.0.0.1:5173`, spawns the Python FastAPI sidecar on the first healthy loopback port in `8888..8988`, verifies `GET /health`, and opens the desktop workspace.
 
-```text
-Serial / BLE / Wi-Fi / Replay
-             |
-             v
-      ProtocolRegistry
-             |
-  C/V/R parser | mixed M/MR/K parser | TextLogProtocol
-             |
-    typed frames and command transactions
-             |
- MatrixStore / history / telemetry / CommandService
-             |
-        FastAPI + WebSocket
-             |
-         React + ECharts
+To run the Python backend standalone (e.g. for API debugging):
+```bash
+./.venv/bin/python -m sensorarray_backend --host 127.0.0.1 --port 8888
 ```
 
-The logical backing geometry remains 8x8. `frame.rows` is the active geometry
-authority and can be any integer from 1 through 8. Canonical `8045e9e9` mixed
-rows keep explicit row mode, unit, scale, validity, freshness, error, `fmt`, and
-eight fixed-point/error tokens. The store also keeps separate CAP, VOLT, and RES value caches so
-an ohm value cannot later be interpreted as pF. A row mode change starts a new
-visible trend segment rather than drawing a line across incompatible units.
+---
 
-## Measurement and row-mode API
+### 5. Key REST & WebSocket Endpoints
 
-Key measurement endpoints are:
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /health` | Sidecar readiness probe (`{"ok": true, "service": "sensorarray_backend"}`) |
+| `GET /api/status` | Full authoritative snapshot (connection, measurement, rowProfile, matrix, telemetry, colourRanges) |
+| `WS  /ws/stream` | Real-time snapshot & history stream |
+| `POST /api/rows` | Request active physical row count (`1..8`) |
+| `GET / POST /api/measurement/mode` | Query or issue global `MODE=CAP\|VOLT\|RES` transaction |
+| `GET / POST /api/measurement/row-modes` | Query or issue atomic 8-row `ROWMODES=<8 chars>` transaction (`{"modes": [...]}`) |
+| `POST /api/export/session` | Export Session Schema V3 (`csv`, `xlsx`, `mat`, `h5`, or mixed `zip`) |
+| `POST /api/import/session` | Import saved session file into offline inspection / Replay |
 
-```text
-GET  /api/measurement/mode
-POST /api/measurement/mode
-GET  /api/measurement/row-modes
-POST /api/measurement/row-modes
-POST /api/measurement/rail       deprecated/debug compatibility only
-POST /api/rows
+---
+
+### 6. Validation Gates & Packaging
+
+Run all software quality gates directly from the repository root:
+
+```bash
+# Python static & unit/integration checks
+./.venv/bin/python -m compileall backend tests/python scripts
+./.venv/bin/python -m ruff check .
+./.venv/bin/python -m pytest -q
+
+# Frontend & Electron checks
+npm run typecheck
+npm run lint
+npm test
+npm run build
+
+# Full Electron + Python sidecar + WebSocket Replay GUI E2E acceptance
+npm run test:e2e
 ```
 
-The row-mode POST body is typed and always has eight entries:
+> **Evidence Boundary:** `npm run test:e2e` launches the real Electron shell, CJS preload bridge, built local `dist/index.html`, and live Python FastAPI sidecar over Replay fixtures (writing screenshots to `validation_artifacts/gui/`). Real board Serial/BLE/Wi-Fi verification is executed separately via `npm run test:hardware` (`node tests/hil/runHardwareHil.mjs --phase=...`) when physical hardware is attached.
 
-```json
-{
-  "modes": ["RES", "VOLT", "VOLT", "CAP", "CAP", "VOLT", "VOLT", "RES"]
-}
-```
-
-The backend encodes that request once as `ROWMODES=RVVCCVVR`. It never emits
-eight separate row commands. The snapshot exposes global and profile
-transactions separately, including applied/pending modes, state, error,
-request ID, generation, and boundary sequence.
-
-Setup profiles store `acquisition.rows` in the full `1..8` range and
-`acquisition.rowModes` as exactly eight modes. An older profile without
-`rowModes` is migrated by repeating its legacy `measurementMode` (or CAP) for
-all rows. Legacy `voltageRail` values remain readable for compatibility but
-are not sent by the normal setup or measurement workflow.
-
-## Desktop behavior
-
-The Measurement Mode panel provides:
-
-- **Set all rows: CAP | VOLT | RES**, using the legacy `MODE` transaction;
-- eight S1-S8 row selectors with a draft profile and one **Apply row modes**
-  button;
-- distinct applied profile, pending profile, transaction state, and error;
-- a read-only **ADS analogue rail span** readout.
-
-All eight row selectors remain visible when `ROWS < 8`. Rows outside the active
-geometry are dimmed and labelled `Inactive with current ROWS setting`; their
-saved profile is retained for later use.
-
-The heatmap renders only S1 through S`frame.rows`, so `ROWS=1` is a 1x8 matrix
-without ghost rows. A mixed matrix remains one physical Nx8 heatmap, but CAP,
-VOLT, and RES are separate ECharts series with separate colour scales and
-units. Axis labels and tooltips include the row mode. CAP Delta C/C0 affects
-only CAP rows; VOLT and RES rows remain absolute.
-
-Backend colour ranges are authoritative and isolated as `cap_absolute`,
-`cap_delta`, `voltage`, and `resistance`. Only finite, valid, fresh, non-error
-cells in active rows participate. Frozen and last-good ranges are stored per
-domain. When usable data has no span, the deterministic fallback is:
-
-- positive CAP/RES: zero to at least `value * 1.05`;
-- VOLT and CAP delta: a zero-centred symmetric extent.
-
-This fixes the single-value midpoint-white bug without a `ROWS==1` colour
-special case.
-
-## Rail and battery telemetry
-
-Normal VOLT and row-profile requests no longer depend on `RAILCFG`. Firmware
-owns the internal rail monitor, and the UI displays only the measured
-`AVDD - AVSS` span, validity, freshness/age, source, reason, and timestamp.
-Unknown telemetry is shown as **Rail unavailable**. The legacy rail endpoint
-and parser remain available only for explicit debug/raw-command compatibility.
-
-Battery state is also backend-owned. `TelemetryStore` keeps the latest attempt
-and the last known good voltage separately. Firmware-provided last-good fields
-take priority; older firmware falls back to a valid measurement from the same
-host device session. An invalid later attempt changes the status/reason but
-does not erase the voltage. A device identity change clears the cache, while a
-temporary reconnect to the same device retains it as stale.
-
-## Validation
-
-Run the software gates from the repository root:
-
-```powershell
-.\.venv\Scripts\python.exe -m compileall src tests scripts
-.\.venv\Scripts\python.exe -m pytest -q
-
-cd desktop
-npm.cmd install
-npm.cmd run typecheck
-npm.cmd run lint
-npm.cmd run test
-npm.cmd run build
-npm.cmd run test:e2e
-```
-
-Electron Replay E2E must use the built local renderer, real Electron preload,
-Python sidecar, REST/WebSocket path, and retained screenshots. It must not be
-reported as BLE HIL.
-
-Real-hardware acceptance requires the full Electron application and the exact
-firmware artifact under test. Each CAP, VOLT, RES, and
-`RVVCCVVR` mixed run is 120 seconds. Switching stress includes at least ten
-cycles of `CAP -> RES -> VOLT -> RVVCCVVR -> CCCCCCCC -> RRRRRRRR ->
-VVVVVVVV`. BLE acceptance must observe accepted responses on `FF11`
-and matching applied events on `FF30`; Serial is not an applied-event sidecar.
-Homogeneous and heterogeneous `ROWMODES` terminals must both be observed and
-reported from the real transport. BLE reconnect acceptance forces 30
-unexpected disconnects and requires automatic same-device resubscription and
-bootstrap on every connection generation. The Serial scientific-recorder
-endurance interval is 450 seconds (7.5 minutes). Its sequence audit is bounded
-by the opening and closing `PERF.frames` watermarks; frames beyond the closing
-watermark are a recorded live tail, not silently assigned to that closed
-interval. Replay remains software evidence only.
-See [validation](docs/validation.md) for the complete evidence checklist and
-required screenshots.
-
-## Windows packaging
-
-From the repository root:
+#### Windows NSIS Installer Packaging
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\package_windows.ps1
-```
-
-Artifacts are written under `desktop/release/`. Smoke-test
-`desktop/release/win-unpacked/SensorArray.exe` before distributing the NSIS
-installer. The packaged application uses the PyInstaller backend sidecar under
-`process.resourcesPath\backend`; end users do not need Python, Node.js, npm, or
-the source tree.
-
-```powershell
-cd desktop
 npm.cmd run test:packaged
 ```
+
+Output artifacts (`win-unpacked/SensorArray.exe` and the NSIS installer) are generated in `release/` with a bundled PyInstaller backend sidecar—end users do not need Python or Node.js installed.
+
+---
+
+### 7. Documentation Index
+
+- [Changelog / Iteration History](CHANGELOG.md)
+- [System Architecture](docs/architecture.md)
+- [Desktop UI Guide](docs/desktop_app.md)
+- [Measurement Protocol Compatibility](docs/measurement-protocol.md)
+- [Validation & Acceptance Specification](docs/validation.md)
+
+---
+
+<a id="中文文档"></a>
+
+## 中文文档
+
+### 1. 项目简介
+
+**SensorArray 桌面端上位机（SensorArray Desktop Host `v2.0.0`）** 是面向 **8×8 多模态传感器阵列** 的跨层桌面测控与科学采集软件，采用 **Electron 桌面容器 + React/TypeScript/ECharts 前端 + Python FastAPI 本地后端 Sidecar** 架构构建。
+
+系统原生支持三种物理量的全阵列同构采集及按行异构混合采集：
+- **电容（`CAP`）**：单位 `pF`，内置 33 pF 硬件电路偏置补偿、单点用户校准偏移、2 秒中位数基线采集以及 `ΔC/C0 (%)` 相对变化率视图。
+- **电压（`VOLT`）**：单位 `V`（底层有符号整数微伏 `scale=-6`），支持压缩 `PGA` 增益/旁路状态诊断，以及基于同启动周期（`bootId`）内部轨跨度的 VSS 相对电压派生。
+- **电阻（`RES`）**：单位 `Ω`（底层整数毫欧 `scale=-3`），支持 `PGA` 增益状态与开路/超量程错误码（`Xhh`）透明呈现。
+
+支持两套相互独立、严格校验请求 ID 的模式切换事务：
+- **`MODE=CAP|VOLT|RES`**：兼容旧版的一键全行切换动作（严格遵循 `MACK` 接收 → `MAPP` 帧边界生效 / `MERR` 拒绝）。
+- **`ROWMODES=<8字符>`**：8 行配置原子下发（`C`/`V`/`R`，例如 `ROWMODES=RVVCCVVR` 将 `S1/S8` 设为电阻、`S2/S3/S6/S7` 设为电压、`S4/S5` 设为电容，严格遵循 `RMACK` → `RMAPP` / `RMERR`）。
+
+**USB 串口（Serial）**、**低功耗蓝牙（BLE `00FF` / `FF10..FF30`）**、**Wi-Fi UDP（`3333..3335`）** 与 **离线回放（Replay）** 四种传输方式共享同一套内容路由解析器、强类型存储、后端权威色标计算与前端视图。
+
+---
+
+### 2. 仓库目录结构
+
+`v2.0.0` 已将 `npm` 与工程配置全面提升至仓库根目录 `/`，无需再进入子目录操作；全部源码与测试按职责归口分类，并已将所有千行级大文件拆分为职责单一的小模块（单文件均低于 500–700 行）：
+
+```text
+SensorArray_Software/
+├── package.json                 # 根级 npm 脚本、依赖与 electron-builder 打包配置
+├── pyproject.toml               # Python 包定义、pytest 与 ruff 配置
+├── main.py                      # Python 后端命令行独立启动入口
+├── tsconfig*.json               # TypeScript 编译配置（前端、Electron、E2E）
+├── vite.config.ts               # Vite 前端打包配置（输入 frontend/，输出 dist/）
+├── vitest.config.ts             # Vitest 前端单元测试配置
+├── eslint.config.js             # ESLint v9 代码检查配置
+├── playwright.config.ts         # Playwright Electron GUI 回放端到端测试配置
+├── CHANGELOG.md                 # 中英双语版本迭代历史记录
+│
+├── assets/                      # 统一静态与品牌图标资源
+│   ├── icon.png                 # 主源图标
+│   ├── icons/                   # 自动生成的 Electron / Windows 多尺寸 PNG 与 ICO 图标
+│   └── public/                  # Vite 静态公共图标（favicon.ico, icon-192/512.png）
+│
+├── backend/                     # Python 后端服务与核心传感器引擎
+│   ├── sensorarray_app/         # 传输层、协议解析、领域模型、状态存储与核心服务
+│   │   ├── app/                 # SensorArrayRuntime 主控 + 生命周期事件与基线/帧处理模块
+│   │   ├── domain/              # 强类型数据帧、状态/事务模型、CAP/VOLT/RES 换算、遥测模型
+│   │   ├── protocol/            # ProtocolRegistry、C/V/R 解析、M/MR/K 混合帧解析、模块化日志解码器
+│   │   ├── services/            # 模块化严格命令事务状态机、同步器、科学录制、设备发现
+│   │   ├── store/               # 分域隔离 MatrixStore 与帧门控、历史环、原始日志缓存、遥测存储
+│   │   └── transport/           # Serial、BLE、Wi-Fi UDP、Replay 传输层实现与会话管理
+│   └── sensorarray_backend/     # FastAPI HTTP/WebSocket 接口与快照编排层
+│       ├── api/                 # 按领域拆分的 REST 路由与 WebSocket 流端点
+│       └── core/                # 模块化 BackendRuntime Mixins、session_data/ V3 多格式编解码、快照
+│
+├── electron/                    # Electron 桌面主进程、CJS Preload 桥接与后端子进程管理
+│   ├── main.ts                  # 窗口生命周期、文件选择/默认保存目录与截图 IPC
+│   ├── preload.cts              # CommonJS 预加载安全桥接（暴露 window.sensorarrayDesktop）
+│   ├── backendProcess.ts        # 8888..8988 动态端口绑定探测、Python 子进程托管与 /health 监控
+│   ├── backendPortPolicy.ts     # 本地回环候选端口策略
+│   └── devLauncher.cjs          # 本地开发模式 Electron 启动器
+│
+├── frontend/                    # React + TypeScript + ECharts 渲染端界面
+│   ├── index.html               # 页面入口
+│   ├── main.tsx                 # React 挂载入口
+│   ├── App.tsx                  # 采集与渲染解耦调度、可拖拽分屏工作台
+│   ├── api/                     # 强类型 HTTP/WebSocket 客户端与契约类型定义
+│   ├── components/              # 热力图、四通道趋势图、配置面板、高级校准面板、命令与日志终端、状态栏
+│   ├── state/                   # 快照视图派生、配置迁移、日志分类与布局工具
+│   └── styles/                  # 模块化样式表（app.css 聚合 base / layout / charts / controls / consoles）
+│
+├── tests/                       # 统一分类管理的全部测试套件
+│   ├── python/                  # Python pytest 单元与集成测试套件
+│   ├── frontend/                # 前端 Vitest 组件与状态单元测试套件
+│   ├── e2e/                     # 真实 Electron + Python Sidecar 回放 GUI E2E 测试与打包冒烟测试
+│   ├── hil/                     # 模块化实机硬件在环（HIL）测试启动器与各阶段用例
+│   └── fixtures/                # 固件参考帧与旧协议兼容测试夹具
+│
+├── docs/                        # 架构设计、测量协议、桌面交互与验收规范文档
+└── scripts/                     # 图标生成脚本（generate_icons.py）与 Windows 打包脚本（package_windows.ps1）
+```
+
+---
+
+### 3. 核心设计原则
+
+- **固件字节权威性**：对齐固件仓库 [`SensorArray`](https://github.com/ErrorChen/SensorArray) 提交 `8045e9e9ec9599533c52c15dfcb6002f79fd15f1`（`M/MR/K` 混合帧、短键身份 `rgen/rrid/pgen/prid`、行级独立掩码与反射 CRC-32）。
+- **严格命令事务状态机**：`MACK` 与 `RMACK` 仅代表固件已入队接收（`accepted`），绝不提前修改已生效模式；仅当收到匹配请求 ID 的 `MAPP` 或 `RMAPP` 时才切换世代（`generation`）与帧边界序号（`seq`）。数据帧绝不充当事务完成信号，错误码 `Xhh` 绝不静默归零。
+- **物理单图多色域热力图**：热力图严格渲染 `S1..S(frame.rows)`（`ROWS=1..8`，无幽灵行）；混合模式下保持单一物理 `N×8` 矩阵，由后端分别提供 `cap_absolute`、`cap_delta`、`voltage`、`resistance` 独立权威色标，单点正电阻自动高于中性色中点而非显示白色，模式切换时历史趋势曲线自动插入断点以防跨单位连线。
+- **只读内部轨与断连保活电池遥测**：常规电压/混合流程不发送 `RAILCFG`，只读展示固件内部监测的 `AVDD - AVSS` 跨度与新鲜度；电池遥测分离维护 `latest`（最新采样尝试）与 `lastGood`（最近有效电压），单次采样超时或同设备短暂重连保留上次有效电压并标注 `stale`/原因，更换板卡身份时自动清空隔离。
+- **高帧率采集与 UI 渲染解耦**：后端异步科学录制器与有界日志磁盘缓存独立于前端 `requestAnimationFrame` 渲染帧率，确保高吞吐无丢包落盘。
+
+---
+
+### 4. 快速开始与本地运行
+
+#### 环境依赖
+- **Python** `>= 3.11`（推荐使用项目根目录 `.venv` 虚拟环境）
+- **Node.js** `>= 20` 与 **npm**
+
+#### 1）安装依赖（直接在仓库根目录执行）
+
+**Linux / macOS：**
+```bash
+python3 -m venv .venv
+./.venv/bin/python -m pip install -e ".[dev]"
+npm install
+```
+
+**Windows（PowerShell）：**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+npm.cmd install
+```
+
+#### 2）启动完整桌面端应用
+
+```bash
+npm run desktop
+```
+
+该命令会自动编译 Electron 主进程与 `preload.cjs`，启动本地 Vite 服务与 Python FastAPI Sidecar（自动探测 `8888..8988` 可用端口并校验 `/health`），随后打开 SensorArray 桌面主窗口。
+
+如需单独启动 Python 后端进行接口联调：
+```bash
+./.venv/bin/python -m sensorarray_backend --host 127.0.0.1 --port 8888
+```
+
+---
+
+### 5. 质量门禁、GUI 验证与打包
+
+所有测试、检查与构建命令均在**仓库根目录**直接运行：
+
+```bash
+# 1. Python 字节码编译、Ruff 静态检查与 Pytest 全量测试
+./.venv/bin/python -m compileall backend tests/python scripts
+./.venv/bin/python -m ruff check .
+./.venv/bin/python -m pytest -q
+
+# 2. 前端与 Electron 类型检查、ESLint、Vitest 单元测试与生产构建
+npm run typecheck
+npm run lint
+npm test
+npm run build
+
+# 3. 真实 Electron + Python Sidecar + WebSocket 回放 GUI 端到端验收测试
+npm run test:e2e
+```
+
+> **验证边界说明**：`npm run test:e2e` 会真实拉起打包后的本地前端产物 `dist/index.html`、Electron 主进程、`preload.cjs` 桥接与 Python FastAPI 后端进程，通过 Replay 夹具完整走通协议解析、状态机、WebSocket 推送与 ECharts 渲染，并将验收截图输出至 `validation_artifacts/gui/`（无需连接物理硬件板卡即可验证上位机软件完整可用）。接入真实硬件板卡后的串口/BLE/Wi-Fi 硬件在环验收请使用 `npm run test:hardware`（`node tests/hil/runHardwareHil.mjs --phase=...`）。
+
+#### Windows 安装包一键构建
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\package_windows.ps1
+npm.cmd run test:packaged
+```
+
+构建产物位于根目录 `release/`（含免安装目录 `release/win-unpacked/SensorArray.exe` 与 NSIS 安装程序），内置 PyInstaller 打包的独立后端 Sidecar，终端用户无需安装 Python 或 Node.js。
+
+---
+
+### 6. 文档导航
+
+- [版本迭代记录（CHANGELOG.md）](CHANGELOG.md)
+- [系统架构设计（docs/architecture.md）](docs/architecture.md)
+- [桌面端交互说明（docs/desktop_app.md）](docs/desktop_app.md)
+- [测量协议兼容说明（docs/measurement-protocol.md）](docs/measurement-protocol.md)
+- [测试与验收规范（docs/validation.md）](docs/validation.md)

@@ -1,11 +1,10 @@
 # Desktop App
 
-The Electron/React desktop app is in `desktop/`:
+The Electron/React desktop app runs directly from the repository root:
 
-```powershell
-cd desktop
-npm.cmd install
-npm.cmd run desktop
+```bash
+npm install
+npm run desktop
 ```
 
 Electron starts the Python backend sidecar, waits for `/health`, opens the

@@ -1,0 +1,197 @@
+:root {
+  font-family: Inter, "Segoe UI", Arial, sans-serif;
+  color: #17202a;
+  background: #f4f6f8;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 1000px;
+  min-height: 680px;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  min-width: 0;
+}
+
+button {
+  min-height: 34px;
+  border: 1px solid #cbd5df;
+  background: #ffffff;
+  color: #17202a;
+  border-radius: 6px;
+  padding: 6px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  border-color: #8191a5;
+  background: #f8fafc;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+button.primary {
+  border-color: #0f766e;
+  background: #0f766e;
+  color: #ffffff;
+}
+
+button.active,
+.segmented button.active {
+  border-color: #274c77;
+  background: #274c77;
+  color: #ffffff;
+}
+
+input,
+select,
+textarea {
+  min-height: 34px;
+  width: 100%;
+  border: 1px solid #cbd5df;
+  background: #ffffff;
+  color: #17202a;
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+textarea {
+  resize: none;
+}
+
+label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #526070;
+}
+
+.segmented {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.segmented button {
+  min-width: 0;
+  font-size: 12px;
+  padding: 5px 6px;
+}
+
+.inputRow,
+.buttonRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.inputRow select,
+.inputRow input {
+  flex: 1;
+}
+
+.inputRow button,
+.buttonRow button {
+  flex: 0 0 auto;
+}
+
+.checkLine {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 500;
+  color: #17202a;
+}
+
+.checkLine input {
+  width: 15px;
+  min-height: 15px;
+}
+
+.checkLine.compact {
+  white-space: nowrap;
+}
+
+.compactField {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.compactField select {
+  width: auto;
+  min-width: 128px;
+}
+
+.scanState {
+  min-height: 18px;
+  font-size: 12px;
+  color: #526070;
+}
+
+.modeOnlyNotice {
+  color: #526070;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 8px;
+  border: 1px solid #d9e0e8;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.inlineError {
+  margin: 0 10px 6px;
+  padding: 5px 8px;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  background: #fff1f2;
+  color: #991b1b;
+  font-size: 12px;
+  max-height: 48px;
+  overflow: hidden;
+}
+
+.inlineNotice {
+  margin: 0 10px 6px;
+  padding: 5px 8px;
+  border: 1px solid #bbf7d0;
+  border-radius: 6px;
+  background: #f0fdf4;
+  color: #166534;
+  font-size: 12px;
+  max-height: 48px;
+  overflow: hidden;
+}
+
+.compactMessage {
+  margin: 0;
+  max-height: none;
+}

@@ -1,0 +1,248 @@
+.appShell {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.statusBar {
+  min-height: 46px;
+  height: auto;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 18px;
+  border-bottom: 1px solid #d9e0e8;
+  background: #ffffff;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+}
+
+.brand {
+  font-size: 17px;
+  font-weight: 700;
+  min-width: 132px;
+}
+
+.statusItems {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.statusItem,
+.socketState,
+.statusError,
+.statusWarning {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  color: #526070;
+  white-space: nowrap;
+}
+
+.statusWarning {
+  color: #b45309;
+  font-weight: 700;
+}
+
+.socketState.connected {
+  color: #0f766e;
+}
+
+.socketState.reconnecting, .socketState.disconnected {
+  color: #b45309;
+}
+
+.statusError {
+  max-width: 380px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #b91c1c;
+}
+
+.mainGrid {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.workspaceSplit,
+.bottomSplit {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+
+.workspaceSplit {
+  flex: 1 1 0;
+  overflow: hidden;
+}
+
+.bottomSplit {
+  flex: 0 0 clamp(180px, 24vh, 320px);
+}
+
+.heatmapPane,
+.commandPane,
+.trendPanel,
+.setupPanel,
+.logPanel,
+.commandPanel,
+.trendGrid,
+.trendCanvas {
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rightPane,
+.logPane {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rightPane {
+  /* Persisted split ratios are viewport-independent. Keep enough width after
+     a later window shrink for two trend columns and the mode/rail controls. */
+  min-width: 380px;
+  display: grid;
+  grid-template-rows: minmax(210px, 0.58fr) minmax(170px, 0.42fr);
+  gap: 12px;
+}
+
+.splitHandle {
+  flex: 0 0 12px;
+  cursor: col-resize;
+  position: relative;
+  touch-action: none;
+}
+
+.splitHandle::after {
+  content: "";
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 5px;
+  width: 2px;
+  border-radius: 2px;
+  background: #c6d0dc;
+}
+
+.splitHandle:hover::after {
+  background: #6b7f96;
+}
+
+.heatmapPanel,
+.setupPanel,
+.advancedPanel,
+.trendPanel,
+.logPanel,
+.commandPanel {
+  background: #ffffff;
+  border: 1px solid #d9e0e8;
+  border-radius: 8px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.heatmapPanel,
+.trendPanel,
+.logPanel,
+.commandPanel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.configPane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.configPane > .setupPanel,
+.configPane > .advancedPanel {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.panelHeader {
+  min-height: 32px;
+  padding: 8px 10px 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: #17202a;
+}
+
+.panelHeader.small {
+  padding: 0;
+  min-height: 24px;
+}
+
+.panelHeaderWithActions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+}
+
+.headerActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.headerActions button {
+  min-height: 28px;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+
+.topLevelTabs, .tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.topLevelTabs {
+  flex: 0 0 auto;
+}
+
+@media (max-width: 900px) {
+  body {
+    min-width: 0;
+  }
+
+  .workspaceSplit, .bottomSplit {
+    flex-direction: column;
+  }
+
+  .splitHandle {
+    flex-basis: 10px;
+    cursor: row-resize;
+  }
+
+  .splitHandle::after {
+    top: 4px;
+    bottom: auto;
+    left: 8px;
+    right: 8px;
+    width: auto;
+    height: 2px;
+  }
+}

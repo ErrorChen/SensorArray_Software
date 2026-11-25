@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sensorarray-software"
-version = "1.0.0"
+version = "2.0.0"
 description = "SensorArray FastAPI backend and Electron desktop host"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -33,17 +33,17 @@ sensorarray-backend = "sensorarray_backend.main:main"
 sensorarray-app = "sensorarray_backend.main:main"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["backend"]
 include = ["sensorarray_backend*", "sensorarray_app*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src"]
+testpaths = ["tests/python"]
+pythonpath = ["backend", "."]
 
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-src = ["src", "tests"]
+src = ["backend", "tests/python"]
 
 [tool.ruff.lint]
 select = ["E", "F"]

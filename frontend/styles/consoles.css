@@ -1,0 +1,162 @@
+.logPanel {
+  height: 100%;
+}
+
+.logTerminal,
+.commandRecords {
+  flex: 1;
+  margin: 0;
+  padding: 8px 10px 10px;
+  overflow: auto;
+  background: #111827;
+  color: #d1d5db;
+  font: 12px Consolas, "SFMono-Regular", monospace;
+  line-height: 1.45;
+}
+
+.commandPanel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding-bottom: 0;
+  overflow: hidden;
+}
+
+.commandPanel .panelHeader {
+  flex: 0 0 auto;
+}
+
+.commandMeta {
+  min-height: 18px;
+  font-size: 12px;
+  color: #526070;
+}
+
+.commandControls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.commandControls select {
+  flex: 1;
+}
+
+.commandMeta,
+.commandControls,
+.commandPanel .buttonRow {
+  margin: 0 10px 8px;
+}
+
+.commandInput {
+  flex: 0 1 clamp(44px, 22%, 84px);
+  min-height: 44px;
+  margin: 0 10px 8px;
+  width: calc(100% - 20px);
+  font: 12px Consolas, "SFMono-Regular", monospace;
+}
+
+.commandRecords {
+  flex: 1 1 auto;
+  min-height: 42px;
+  overflow: auto;
+}
+
+.logTools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.logTools input {
+  width: 170px;
+}
+
+.logTools select {
+  width: 120px;
+}
+
+.statusList {
+  flex: 1;
+  overflow: auto;
+  padding: 0 10px 10px;
+  display: grid;
+  align-content: start;
+  gap: 8px;
+}
+
+.statusCard {
+  border: 1px solid #d9e0e8;
+  border-radius: 8px;
+  padding: 8px;
+  min-width: 0;
+}
+
+.statusCardHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.statusCardHeader time {
+  margin-left: auto;
+  color: #526070;
+}
+
+.statusCard p {
+  margin: 6px 0;
+  font-size: 12px;
+  color: #526070;
+}
+
+.statusCard dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 4px 10px;
+  margin: 0;
+}
+
+.statusCard dl div {
+  min-width: 0;
+}
+
+.statusCard dt {
+  font-size: 10px;
+  color: #526070;
+}
+
+.statusCard dd {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+}
+
+.severityBadge {
+  border-radius: 999px;
+  padding: 2px 7px;
+  color: #ffffff;
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.severityBadge.ok {
+  background: #0f766e;
+}
+
+.severityBadge.info {
+  background: #274c77;
+}
+
+.severityBadge.warn {
+  background: #b45309;
+}
+
+.severityBadge.error {
+  background: #b91c1c;
+}
