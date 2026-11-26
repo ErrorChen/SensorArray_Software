@@ -39,6 +39,9 @@ class BackendRuntime(
             "cap_absolute": (None, None),
             "cap_delta": (None, None),
             "voltage": (None, None),
+            "voltage_ground": (None, None),
+            "voltage_vss_relative": (None, None),
+            "voltage_rail_normalized": (None, None),
             "resistance": (None, None),
         }
         self._resolvedColourRanges = dict(self._lastColourRanges)

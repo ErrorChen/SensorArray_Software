@@ -33,6 +33,7 @@ class TransportEnvelope:
     metadata: dict[str, Any] = field(default_factory=dict)
     connectionGeneration: int = 0
     bootId: int | None = None
+    ownerToken: str = ""
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,12 @@ class RailTelemetry:
     avddUv: int | None = None
     avssUv: int | None = None
     bootId: int | None = None
+    splitUv: int | None = None
+    aincomUv: int | None = None
+    uncertaintyUv: int | None = None
+    calUs: int | None = None
+    firmwareSession: str = ""
+    ownerToken: str = ""
 
     @property
     def spanUv(self) -> int | None:
@@ -148,6 +155,7 @@ class BootInfo:
     sessionGeneration: int = 0
     connectionGeneration: int = 0
     rawFields: dict[str, str] = field(default_factory=dict)
+    ownerToken: str = ""
 
 
 @dataclass(frozen=True)
@@ -160,6 +168,7 @@ class ReadyInfo:
     sessionGeneration: int = 0
     connectionGeneration: int = 0
     rawFields: dict[str, str] = field(default_factory=dict)
+    ownerToken: str = ""
 
 
 @dataclass(frozen=True)
@@ -172,6 +181,15 @@ class ProtocolInfo:
     compatible: bool
     incompatibility: str = ""
     rawFields: dict[str, str] = field(default_factory=dict)
+    capabilities: tuple[str, ...] = ()
+    legacyGenPolicy: str = ""
+    railMonitorCapability: str = "unknown"
+    adcCrc: str = ""
+    usbBackendCapability: str = ""
+    supportsConfigIdentity: bool = False
+    supportsConfigQuery: bool = False
+    supportsSession64: bool = False
+    supportsCaps2: bool = False
 
 
 @dataclass(frozen=True)
@@ -181,6 +199,8 @@ class BuildInfo:
     project: str
     proto: str
     rawFields: dict[str, str] = field(default_factory=dict)
+    version: str = ""
+    elfSha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -205,6 +225,7 @@ class PerformanceInfo:
     bootId: int | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
     rawFields: dict[str, str] = field(default_factory=dict)
+    ownerToken: str = ""
 
 
 @dataclass(frozen=True)
@@ -276,6 +297,7 @@ class LogRecord:
     category: str = LogCategory.DIAGNOSTIC.value
     connectionGeneration: int = 0
     bootId: int | None = None
+    ownerToken: str = ""
 
 
 @dataclass(frozen=True)
@@ -316,6 +338,13 @@ class CommandTransactionEvent:
     rawFields: dict[str, str] = field(default_factory=dict)
     sessionGeneration: int = 0
     rawText: str = ""
+    firmwareSession: str = ""
+    bootId: int | None = None
+    configRevision: int | None = None
+    boundarySeq: int | None = None
+    identityKnown: bool | None = None
+    connectionGeneration: int = 0
+    ownerToken: str = ""
 
 
 @dataclass(frozen=True)
@@ -357,6 +386,7 @@ class TransportStateEvent:
     sessionGeneration: int
     message: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    ownerToken: str = ""
 
 
 @dataclass(frozen=True)

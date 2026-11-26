@@ -107,7 +107,8 @@ class RuntimePreferencesMixin:
         if display:
             self.update_display_settings(display)
             if "trendLatestN" in display and display["trendLatestN"] is not None:
-                self.ui.trendLatestN = max(1, int(display["trendLatestN"]))
+                latest_n = int(display["trendLatestN"])
+                self.ui.trendLatestN = 0 if latest_n <= 0 else latest_n
         offsets = payload.get("offsetsPf")
         if offsets is not None:
             self.set_offsets_bulk(offsets)
@@ -134,8 +135,6 @@ class RuntimePreferencesMixin:
             self.preferredMeasurementMode = requested_mode
         row_modes = acquisition.get("rowModes")
         if row_modes is None:
-            # Schema 1/2 migration: the old global preference described every
-            # row. Do not make legacy profiles fail to open.
             row_modes = [self.preferredMeasurementMode] * 8
         normalized_row_modes = _normalize_row_modes(row_modes)
         self.preferredRowModes = normalized_row_modes
@@ -159,9 +158,6 @@ class RuntimePreferencesMixin:
             if self._preferenceApplyState["state"] == "WAITING_BOOTSTRAP":
                 warnings.append("measurement preferences stored and will apply in order after bootstrap")
         else:
-            # A profile remains a host preference while offline/replaying.
-            # Update only display geometry; no synthetic firmware transaction
-            # is created and no command is queued for a future connection.
             self.matrixStore.set_active_rows_for_display(self.preferredRows)
             self.commands.requestedRows = self.preferredRows
             self.commands.activeRows = self.preferredRows
@@ -172,9 +168,19 @@ class RuntimePreferencesMixin:
         transition = self.lastBootTransition
         boot_id = self.commands.bootId
         existing_target = self._preferenceApplyState.get("targetBootId")
-        interrupted_apply = existing_target is not None and existing_target == boot_id and self._preferenceApplyState.get("state") not in {
-            "COMPLETE", "DISABLED", "IDLE"
-        }
+        pending_explicit = self._preferenceApplyState.get("reason") == "explicit_setup_profile" and (
+            self._preferenceApplyState.get("state") == "WAITING_BOOTSTRAP"
+        )
+        interrupted_apply = (
+            existing_target is not None
+            and existing_target == boot_id
+            and self._preferenceApplyState.get("state") not in {"COMPLETE", "DISABLED", "IDLE"}
+        )
+        if pending_explicit:
+            self._preferenceApplyState["targetBootId"] = boot_id
+            self._preferenceApplyState["state"] = "READY"
+            self._advance_preference_apply()
+            return
         if transition.get("bootChanged") and self.resumeMeasurementAfterDeviceRestart:
             self._start_preference_apply("device_reboot", restore_measurement=True, target_boot_id=boot_id)
             return
@@ -191,8 +197,27 @@ class RuntimePreferencesMixin:
                 "error": "",
                 "commands": [],
             }
-        if self.preferredUsbStream != "DEVICE_DEFAULT" and self.synchronizer.status.source == "serial":
+        if self._should_apply_usb_stream_preference():
             self._start_preference_apply("safe_usb_preference", restore_measurement=False, target_boot_id=boot_id)
+
+    def _is_otg_usb_firmware(self) -> bool:
+        proto = self.synchronizer.protocol
+        if proto is not None and proto.usbBackendCapability in {"usb_cdc_data_v1", "usb_vendor_bulk_v1"}:
+            return True
+        current_usb = (
+            asdict(self.synchronizer.usbStream)
+            if self.synchronizer.usbStream is not None
+            else (self.deviceInfo.get("usbStream") or {})
+        )
+        raw_fields = current_usb.get("rawFields") or {}
+        if str(raw_fields.get("scope", "")).lower() == "otg_data":
+            return True
+        return str(current_usb.get("mode", "")).upper() in {"CDC", "BULK"}
+
+    def _should_apply_usb_stream_preference(self) -> bool:
+        if self.preferredUsbStream == "DEVICE_DEFAULT" or self.synchronizer.status.source != "serial":
+            return False
+        return not self._is_otg_usb_firmware()
 
     def _start_preference_apply(
         self,
@@ -218,7 +243,11 @@ class RuntimePreferencesMixin:
         if self.synchronizer.status.state != "SYNCED" or not self.commands.authoritativeStateKnown:
             self._preferenceApplyState["state"] = "WAITING_BOOTSTRAP"
             return
-        if self.commands.pendingRows is not None or self.commands.pendingRowModes is not None or self.commands.pendingMode is not None:
+        if (
+            self.commands.pendingRows is not None
+            or self.commands.pendingRowModes is not None
+            or self.commands.pendingMode is not None
+        ):
             self._preferenceApplyState["state"] = "WAITING_TRANSACTION"
             return
         try:
@@ -234,9 +263,11 @@ class RuntimePreferencesMixin:
                     self._preferenceApplyState["state"] = "WAITING_ROW_MODES"
                     self._preferenceApplyState["commands"].append(f"ROWMODES={encoded}")
                     return
-            if self.preferredUsbStream != "DEVICE_DEFAULT" and self.synchronizer.status.source == "serial":
-                current_usb = self.deviceInfo.get("usbStream") or (
-                    asdict(self.synchronizer.usbStream) if self.synchronizer.usbStream is not None else {}
+            if self._should_apply_usb_stream_preference():
+                current_usb = (
+                    asdict(self.synchronizer.usbStream)
+                    if self.synchronizer.usbStream is not None
+                    else (self.deviceInfo.get("usbStream") or {})
                 )
                 if str(current_usb.get("mode", "")).upper() != self.preferredUsbStream:
                     self.request_usb_stream(self.preferredUsbStream)
@@ -260,7 +291,7 @@ class RuntimePreferencesMixin:
             return
         if isinstance(event, CommandTransactionEvent):
             if str(event.phase).lower() in {"failed", "rejected", "error"} and str(event.commandType).lower() in {
-                "rows", "row_modes"
+                "rows", "row_modes", "mode", "usb_stream"
             }:
                 self._preferenceApplyState["state"] = "ERROR"
                 self._preferenceApplyState["error"] = str(event.error or event.state or "firmware rejected preference")

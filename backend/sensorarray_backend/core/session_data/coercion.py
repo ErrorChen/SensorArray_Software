@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json
+import math
 from typing import Any
 
 import numpy as np
@@ -56,6 +56,10 @@ CSV_COLUMNS = [
     "railSource",
     "railReason",
     "source",
+    "firmwareSession",
+    "configRevision",
+    "boundarySeq",
+    "railBootId",
     # Compatibility aliases retained for existing V2 analysis scripts.
     "measurementMode",
     "timeSeconds",
@@ -270,13 +274,29 @@ def _bool_value(value: Any) -> bool:
 def _optional_int(value: Any) -> int | None:
     if value in {None, ""}:
         return None
-    return _int_value(value, 0)
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    try:
+        text = str(value).strip()
+        if not text:
+            return None
+        return int(text, 0)
+    except (TypeError, ValueError):
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(parsed) or not parsed.is_integer():
+            return None
+        return int(parsed)
 
 
 def _optional_float(value: Any) -> float | None:
     if value in {None, ""}:
         return None
-    return _float_value(value, 0.0)
+    return _json_number(value)
 
 
 def _optional_string(value: Any) -> str | None:
@@ -338,4 +358,6 @@ def _rail_value(rail: dict[str, Any], primary: str, alias: str) -> Any:
 
 
 def _json_text(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+    from sensorarray_backend.core.json_sanitize import strict_json_dumps
+
+    return strict_json_dumps(value)

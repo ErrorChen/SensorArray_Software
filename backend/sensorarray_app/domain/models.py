@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+from .config_identity import (
+    AdsFaultEvent,
+    ConfigurationSnapshotEvent,
+    DomainTerminalStatus,
+    FirmwareConfigIdentity,
+    FrameIdentity,
+    PreviewFrameEvent,
+)
 from .frame_models import (
     CapacitanceFrame,
     ConfiguredRowModeProfile,
@@ -68,6 +76,9 @@ DomainEvent = (
     | CommandApplied
     | CommandTransactionEvent
     | AdsDiagnosticEvent
+    | AdsFaultEvent
+    | ConfigurationSnapshotEvent
+    | PreviewFrameEvent
     | TransportStateEvent
     | ParserErrorEvent
     | DiagnosticSummary
@@ -75,6 +86,12 @@ DomainEvent = (
 
 __all__ = [
     "AdsDiagnosticEvent",
+    "AdsFaultEvent",
+    "ConfigurationSnapshotEvent",
+    "DomainTerminalStatus",
+    "FirmwareConfigIdentity",
+    "FrameIdentity",
+    "PreviewFrameEvent",
     "BatteryTelemetry",
     "BootInfo",
     "BuildInfo",

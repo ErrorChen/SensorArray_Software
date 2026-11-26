@@ -5,6 +5,47 @@ All notable architectural, protocol, desktop UI, and verification milestones of 
 
 ---
 
+## [v2.1.0] — 2026-11-26 — Protocol v2 (`5cc4d7d`), Authority Convergence & Transport Hardening / 协议 v2 适配、配置权威收敛与传输隔离修复
+
+### English Summary
+
+1. **Firmware Protocol v2 (`5cc4d7d`) Ingestion & Integrity**
+   - Extended `ProtocolRegistry` & `TextLogProtocol` for `PROTO,version=2`, `CONFIG` snapshots (`ConfigurationSnapshotEvent`), `B20` preview frames (`PreviewFrameEvent`, never admitted as complete scientific frames), `ADSFAULT*` diagnostics with ESP-IDF 5.5.5 error descriptions, and `UINT32_MAX` battery/rail sentinel normalization.
+   - Enforced strict integer/finite float bounds and verified `K` trailer identity (`session`, `bootId`, `rev`) and acquisition subset invariants (`valid ⊆ acquired ⊆ expected`) across `cap_ascii`, `measurement_ascii`, and `mixed_ascii`.
+   - Added 31 byte-verified golden fixtures from firmware commit `5cc4d7d1bae50278a1605861e4fbd178c56c3f83` (`tests/fixtures/config_identity/`).
+
+2. **Atomic `CONFIG` Authority, Command Arbitration & Bounded Resync**
+   - Added `ConfigArbiter` (`backend/sensorarray_app/services/config_arbiter.py`) enforcing single outstanding writer across `MODE`, `ROWS`, and `ROWMODES`, preserving separated `C.gen/rid` (`ROWS`) vs `V/R.gen/rid` (`MODE`) domains, and reconciling terminal outcomes across reconnects within the same `firmwareSession` (including same-`rev` updates and `ABORTED_BY_REBOOT` across reboots).
+   - Eliminated the historical `VOLT -> CAP (outcome_unknown)` stall that rejected 246 valid `CAP` frames; bounded `DeviceSynchronizer.request_resync()` (coalesced `CONFIG?`/`STATE?` only, transitioning to `UNRESOLVED` on budget exhaustion).
+   - Implemented atomic `install_authority()` and modular `u32_compare` / `ahead_of_authority` gating in `MatrixGateMixin` / `MatrixStore`.
+
+3. **Transport Ownership, Dual-CDC Serial & Connection Safety**
+   - Added monotonic `ownerToken` + `sessionGeneration` epoch checks before reset side effects and preserved original frame provenance without re-stamping.
+   - Added USB dual-CDC classification (`303A:4042` CDC0 `formal_data_ctrl` vs CDC1 `debug_log`, `303A:4041` unsupported bulk), vanished-COM reconnect safety (no opening absent ports or falling back across boards), OTG `USBSTREAM` skip, scoped/bounded `BleFragmentReassembler`, BLE disconnect generation fencing, and Wi-Fi UDP source-IP filtering.
+
+4. **Parser Liveness, Compact History (< 80 MB), Shared Voltage Transform & UI Alignment**
+   - Hardened legacy binary anti-hijack (`SAC1` prefix-only retention & timeout expiry), bounded line buffers (`4096 B`), `history_store.py` interned string storage (~`44.25 MB` for 18,000 frames, `U64_MAX` timestamp safe), strict `allow_nan=False` JSON sanitization, lazy WebSocket invalidation, recorder stop-timeout isolation, UTF-8 HDF5/CSV/ZIP/XLSX/MAT round-trip, and unified `voltage_transform.py` across snapshots and trends (`trendLatestN=0` = full session).
+   - Aligned React/TypeScript components (`SetupPanel`, `MeasurementModeControl`, `RowModeProfileControl`, `StatusBar`, `Heatmap`, `TrendGrid`) with v2 authority revisions, stale-source clearing, reconnect cancellation, and per-reference voltage colour scaling.
+
+### 中文迭代摘要
+
+1. **固件协议 v2（`5cc4d7d`）接入与完整校验**
+   - 在 `ProtocolRegistry` 与 `TextLogProtocol` 接入 `PROTO v2`、`CONFIG` 配置权威快照、`B20` 预览帧（严禁冒充完整科学帧）、`ADSFAULT*` 故障事件与 ESP-IDF 5.5.5 错误码映射，并将 `UINT32_MAX` 哨兵值规范为 `None`。
+   - 为 `cap_ascii` / `measurement_ascii` / `mixed_ascii` 引入严格有界数值解析、`valid ⊆ acquired ⊆ expected` 子集校验及 `K` 帧尾独立身份核验（`session`/`bootId`/`rev`），并引入来自固件 `5cc4d7d` 的 31 份金样夹具。
+
+2. **原子化 `CONFIG` 权威状态、单写者仲裁与有界重同步**
+   - 新增 `ConfigArbiter` 单写者仲裁器，严格隔离 `C.gen/rid`（行数域）与 `V/R.gen/rid`（模式域），修复了命令终态未知时界面滞留 `VOLT -> CAP (outcome_unknown)` 导致连续拒绝 246 帧合法 `CAP` 数据的历史故障。
+   - `DeviceSynchronizer` 接入 `CONFIG?` 重同步与防风暴退避（仅发只读查询、配额耗尽转入 `UNRESOLVED`），`MatrixStore` 实现原子锁安装与 `u32` 回绕比较。
+
+3. **传输所有权令牌、双 CDC 串口角色识别与旧事件隔离**
+   - 引入单调递增 `ownerToken` 与 `sessionGeneration` 校验，在产生状态重置前拦截陈旧事件，且不再篡改历史帧原始归属字段。
+   - 串口新增双 CDC 识别（`303A:4042` 区分 CDC0 数据控制口与 CDC1 调试口，`303A:4041` 明确标示不支持），失效 COM 口重连绝不盲开或串连其它板卡；同步修复 BLE 分片隔离、断连代次隔离与 Wi-Fi UDP 源 IP 过滤。
+
+4. **解析存活性、紧凑历史存储（< 80 MB）、统一派生电压与前端对齐**
+   - 加固传统二进制协议抗劫持与超大整数/超长行存活性、`MatrixHistoryStore` 字符串驻留压缩（18,000 帧约 `44.25 MB` 且支持 `U64_MAX` 时间戳）、严格禁止非有限 JSON 数字（`allow_nan=False`）、录音跨会话隔离、HDF5 UTF-8 编码与统一 `voltage_transform.py` 变换；前端完整呈现 `rev`/`boot`/故障/陈旧来源状态及独立电压色标域。
+
+---
+
 ## [v2.0.0] — 2026-11-25 — Unified Root Architecture & Modular Codebase Refactoring / 统一根级架构重组与全模块拆分重构
 
 ### English Summary

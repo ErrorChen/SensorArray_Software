@@ -74,12 +74,17 @@ def _export_h5(model: SessionModel) -> bytes:
         current = handle.create_group("current")
         current.create_dataset("matrix", data=model.currentMatrix)
         current.create_dataset("valid_mask", data=model.currentValidMask.astype(np.uint8))
+        string_dtype = h5py.string_dtype(encoding="utf-8")
         frames = handle.create_group("frames")
         for name, value in arrays.items():
             if value.dtype.kind in {"U", "O"}:
                 dataset_name = name.removeprefix("frame_")
                 dataset_name = dataset_name.removeprefix("frames_")
-                frames.create_dataset(dataset_name, data=np.asarray(value, dtype="S128"))
+                str_array = np.asarray(
+                    ["" if item is None else str(item) for item in value.ravel()],
+                    dtype=object,
+                ).reshape(value.shape)
+                frames.create_dataset(dataset_name, data=str_array, dtype=string_dtype)
             elif name.startswith("frame_"):
                 frames.create_dataset(name.removeprefix("frame_"), data=value)
             elif name.startswith("frames_"):
@@ -89,7 +94,6 @@ def _export_h5(model: SessionModel) -> bytes:
         if all(frame.mode == "CAP" for frame in model.frames):
             current.create_dataset("matrix_pf", data=model.currentMatrix)
             frames.create_dataset("values_pf", data=arrays["frames_physical_values"])
-        string_dtype = h5py.string_dtype(encoding="utf-8")
         handle.create_dataset("events", data=np.asarray([_json_text(event) for event in model.events], dtype=object), dtype=string_dtype)
     return output.getvalue()
 
@@ -214,6 +218,11 @@ def _frame_arrays(frames: list[SessionFrame]) -> dict[str, np.ndarray]:
         "frame_avss_uv": np.asarray([_array_signed_int_or_missing(_rail_value(frame.rail or {}, "avssUv", "avss")) for frame in frames], dtype=np.int64),
         "frame_rail_span_uv": np.asarray([_array_int_or_missing(_rail_value(frame.rail or {}, "railSpanUv", "railSpan")) for frame in frames], dtype=np.int64),
         "frame_rail_boot_id": np.asarray([_array_int_or_missing((frame.rail or {}).get("bootId")) for frame in frames], dtype=np.int64),
+        "frame_rail_source": np.asarray([str((frame.rail or {}).get("railSource") or "") for frame in frames], dtype="U32"),
+        "frame_rail_reason": np.asarray([str((frame.rail or {}).get("railReason") or "") for frame in frames], dtype=object),
+        "frame_firmware_session": np.asarray([frame.firmwareSession for frame in frames], dtype="U32"),
+        "frame_config_revision": np.asarray([_array_int_or_missing(frame.configRevision) for frame in frames], dtype=np.int64),
+        "frame_boundary_seq": np.asarray([_array_int_or_missing(frame.boundarySeq) for frame in frames], dtype=np.int64),
     }
 
 
@@ -311,7 +320,18 @@ def _arrays_to_frames(
                         _extra_value(extra, "frame_rail_span_uv", "rail_span_uv"), index
                     ),
                     "bootId": _array_optional_int(_extra_value(extra, "frame_rail_boot_id", "rail_boot_id"), index),
+                    "railSource": _array_string(_extra_value(extra, "frame_rail_source", "rail_source"), index, ""),
+                    "railReason": _array_string(_extra_value(extra, "frame_rail_reason", "rail_reason"), index, ""),
                 },
+                firmwareSession=_array_string(
+                    _extra_value(extra, "frame_firmware_session", "firmware_session"), index, ""
+                ),
+                configRevision=_array_optional_int(
+                    _extra_value(extra, "frame_config_revision", "config_revision"), index
+                ),
+                boundarySeq=_array_optional_int(
+                    _extra_value(extra, "frame_boundary_seq", "boundary_seq"), index
+                ),
             )
         )
     if not frames:
@@ -342,6 +362,13 @@ def _array_matrix(value: Any, index: int, default: Any) -> np.ndarray:
     selected = array[index]
     if selected.size != 64:
         return fallback
+    if selected.dtype.kind == "S" or (
+        selected.dtype.kind == "O" and any(isinstance(item, bytes) for item in selected.flat)
+    ):
+        return np.asarray(
+            [item.decode("utf-8", errors="replace") if isinstance(item, bytes) else item for item in selected.flat],
+            dtype=object,
+        ).reshape(64)
     return selected.reshape(64)
 
 

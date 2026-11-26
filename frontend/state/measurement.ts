@@ -114,6 +114,18 @@ export function transitionDescription(snapshot: BackendSnapshotPayload | null | 
   if (measurement.transitionState === "timeout") {
     return `Mode transition timed out${request}`;
   }
+  if (measurement.transitionState === "outcome_unknown") {
+    return `Command outcome unknown; awaiting CONFIG? resync${request}`;
+  }
+  if (measurement.transitionState === "resync_required") {
+    return `Authoritative device resync required${request}`;
+  }
+  if (measurement.transitionState === "not_sent") {
+    return measurement.error || "Command was not sent";
+  }
+  if (measurement.transitionState === "resync_confirmed") {
+    return `Applied: ${measurement.appliedMode} (resynced)`;
+  }
   if (measurement.transitionState === "error") {
     return measurement.error || `Mode transition failed${request}`;
   }
@@ -121,7 +133,10 @@ export function transitionDescription(snapshot: BackendSnapshotPayload | null | 
 }
 
 export function cellMeasurementState(matrix: MatrixSnapshot, row: number, col: number): CellMeasurementState {
-  const value = finiteOrNull(matrix.displayValues?.[row]?.[col] ?? matrix.values?.[row]?.[col]);
+  const rawDisplay = Array.isArray(matrix.displayValues)
+    ? matrix.displayValues[row]?.[col]
+    : matrix.values?.[row]?.[col];
+  const value = finiteOrNull(rawDisplay);
   const legacyValid = matrix.validMask?.[row]?.[col];
   const valid = matrix.valid?.[row]?.[col] ?? legacyValid ?? false;
   const fresh = matrix.fresh?.[row]?.[col] ?? false;
@@ -171,6 +186,9 @@ export function isCellDisplayable(cell: CellMeasurementState): boolean {
 
 export function matrixDisplayUnit(snapshot: BackendSnapshotPayload): string {
   if (measurementQuantity(snapshot) === "capacitance" && snapshot.display.displayMode === "delta_percent") {
+    return "%";
+  }
+  if (measurementQuantity(snapshot) === "voltage" && snapshot.display.voltageReference === "rail_normalized") {
     return "%";
   }
   return snapshot.matrix.unit === "ohm" ? "\u03A9" : snapshot.matrix.unit;

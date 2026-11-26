@@ -38,7 +38,7 @@ class RuntimeDisplayOffsetsMixin:
                 raise ValueError("voltageReference must be ground, vss_relative, or rail_normalized")
             self.ui.voltageReference = reference
         if "circuitOffsetPf" in payload and payload["circuitOffsetPf"] is not None:
-            offset = float(payload["circuitOffsetPf"])
+            offset = _finite_float(payload["circuitOffsetPf"], "circuitOffsetPf")
             if offset != self.ui.circuitOffsetPf:
                 self.ui.circuitOffsetPf = offset
                 self.registry.cap.circuit_offset_pf = offset
@@ -113,8 +113,9 @@ class RuntimeDisplayOffsetsMixin:
     def set_trend_latest_n(self, latest_n: int) -> dict[str, Any]:
         latest = int(latest_n)
         if latest <= 0:
-            latest = self.matrixStore.history.capacity
-        latest = min(max(latest, 1), self.matrixStore.history.capacity)
+            latest = 0
+        else:
+            latest = min(latest, self.matrixStore.history.capacity)
         self.ui.trendLatestN = latest
         return history_payload(self, latest_n=latest)
 
@@ -211,6 +212,12 @@ class RuntimeDisplayOffsetsMixin:
             self.invalidate_baseline(reason)
             self._host_log("Display", "warning", f"Baseline invalid: {reason}")
 
+    def _voltage_colour_domain(self) -> str:
+        ref = str(getattr(self.ui, "voltageReference", "ground") or "ground").strip().lower()
+        if ref in {"ground", "vss_relative", "rail_normalized"}:
+            return f"voltage_{ref}"
+        return "voltage"
+
     def color_range(
         self,
         matrix: np.ndarray,
@@ -224,7 +231,7 @@ class RuntimeDisplayOffsetsMixin:
             if current.mode == "CAP":
                 domain = "cap_delta" if self.ui.displayMode == DisplayMode.DELTA_PERCENT else "cap_absolute"
             elif current.mode == "VOLT":
-                domain = "voltage"
+                domain = self._voltage_colour_domain()
             elif current.mode == "RES":
                 domain = "resistance"
             else:
@@ -244,7 +251,8 @@ class RuntimeDisplayOffsetsMixin:
         row_modes = tuple(matrix_snapshot.rowModes)
         output: dict[str, dict[str, float | bool | None]] = {}
         cap_domain = "cap_delta" if self.ui.displayMode == DisplayMode.DELTA_PERCENT else "cap_absolute"
-        for mode, domain in (("CAP", cap_domain), ("VOLT", "voltage"), ("RES", "resistance")):
+        volt_domain = self._voltage_colour_domain()
+        for mode, domain in (("CAP", cap_domain), ("VOLT", volt_domain), ("RES", "resistance")):
             mode_mask = np.zeros((8, 8), dtype=bool)
             for row_index in range(active_rows):
                 if row_modes[row_index] == mode:
@@ -255,9 +263,18 @@ class RuntimeDisplayOffsetsMixin:
                 "max": maximum,
                 "frozen": bool(self.ui.freezeColor),
             }
+        output["voltage"] = dict(output[volt_domain])
         # Always expose all typed domains; absent domains receive a
         # deterministic cold-start or their own previous nondegenerate range.
-        for domain in ("cap_absolute", "cap_delta", "voltage", "resistance"):
+        for domain in (
+            "cap_absolute",
+            "cap_delta",
+            "voltage",
+            "voltage_ground",
+            "voltage_vss_relative",
+            "voltage_rail_normalized",
+            "resistance",
+        ):
             if domain in output:
                 continue
             minimum, maximum = self._colour_range_for_domain(domain, np.empty(0), np.empty(0, dtype=bool))
@@ -281,11 +298,15 @@ class RuntimeDisplayOffsetsMixin:
         if valid_mask is not None:
             valid &= np.asarray(valid_mask, dtype=bool).reshape(values.shape)
         finite = values[valid]
+        symmetric = domain in {"cap_delta", "voltage", "voltage_ground"} or (
+            domain == "voltage_vss_relative"
+            and (finite.size == 0 or float(np.max(finite)) == float(np.min(finite)))
+        )
         if finite.size:
             minimum = float(np.min(finite))
             maximum = float(np.max(finite))
             if maximum > minimum:
-                if domain in {"cap_delta", "voltage"}:
+                if symmetric:
                     extent_minimum = 0.5 if domain == "cap_delta" else 0.001
                     extent = max(abs(minimum), abs(maximum), extent_minimum)
                     result = (-extent, extent)
@@ -298,15 +319,12 @@ class RuntimeDisplayOffsetsMixin:
             result = (float(cached[0]), float(cached[1]))
             return self._remember_colour_range(domain, result)
         value = float(finite[0]) if finite.size else 0.0
-        if domain == "cap_delta":
-            extent = max(abs(value) * 1.05, 0.5)
+        if symmetric:
+            extent_minimum = 0.5 if domain == "cap_delta" else 0.001
+            extent = max(abs(value) * 1.05, extent_minimum)
             result = (-extent, extent)
             return self._remember_colour_range(domain, result)
-        if domain == "voltage":
-            extent = max(abs(value) * 1.05, 0.001)
-            result = (-extent, extent)
-            return self._remember_colour_range(domain, result)
-        minimum_extent = 1.0
+        minimum_extent = 0.001 if domain == "voltage_vss_relative" else 1.0
         if value > 0:
             result = (0.0, max(value * 1.05, minimum_extent))
             return self._remember_colour_range(domain, result)

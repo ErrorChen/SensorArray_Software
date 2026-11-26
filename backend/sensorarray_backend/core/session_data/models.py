@@ -80,6 +80,9 @@ class SessionFrame:
     rowUnits: tuple[str, ...] | None = None
     rowScales: tuple[int | None, ...] | None = None
     rail: dict[str, Any] | None = None
+    firmwareSession: str = ""
+    configRevision: int | None = None
+    boundarySeq: int | None = None
 
     @property
     def mode(self) -> str:
@@ -262,6 +265,13 @@ def _frames_from_payload(payload: dict[str, Any], current_values: np.ndarray, cu
             profileRequestId=_optional_int(current.get("profileRequestId")),
             wireRowProfile=_optional_string(current.get("wireRowProfile")),
             rail=dict(payload.get("rail") or {}),
+            firmwareSession=str(current.get("firmwareSession") or metadata.get("firmwareSession") or ""),
+            configRevision=_optional_int(
+                current.get("configRevision") if current.get("configRevision") is not None else metadata.get("configRevision")
+            ),
+            boundarySeq=_optional_int(
+                current.get("boundarySeq") if current.get("boundarySeq") is not None else metadata.get("boundarySeq")
+            ),
         )
     ]
 
@@ -287,10 +297,10 @@ def _frame_from_history_dict(index: int, frame: dict[str, Any]) -> SessionFrame:
         float(timestamp_us) / 1_000_000.0 if timestamp_us is not None else float(index),
     )
     rail = frame.get("rail") if isinstance(frame.get("rail"), dict) else {
-        key: frame.get(key)
+        ("bootId" if key == "railBootId" else key): frame.get(key)
         for key in (
             "railValid", "railFresh", "railAge", "avddUv", "avssUv", "railSpanUv",
-            "railSource", "railReason",
+            "railSource", "railReason", "railBootId",
         )
         if key in frame
     }
@@ -349,4 +359,7 @@ def _frame_from_history_dict(index: int, frame: dict[str, Any]) -> SessionFrame:
         rowUnits=_optional_string_tuple(frame.get("rowUnits")),
         rowScales=_optional_scale_tuple(frame.get("rowScales")),
         rail=dict(rail),
+        firmwareSession=str(frame.get("firmwareSession") or ""),
+        configRevision=_optional_int(frame.get("configRevision")),
+        boundarySeq=_optional_int(frame.get("boundarySeq")),
     )

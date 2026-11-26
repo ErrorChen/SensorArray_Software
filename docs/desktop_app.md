@@ -23,9 +23,9 @@ raw/event log
 
 The setup panel separates transport, active geometry, and measurement profile:
 
-- Transport: Serial, Bluetooth LE, Wi-Fi UDP, or Replay.
-- ROWS: every integer 1 through 8.
-- Set all rows: CAP, VOLT, or RES.
+- Transport: Serial (with ESP32-S3 dual-CDC `303A:4042` DATA CTRL vs Debug Log detection and reconnect cancellation), Bluetooth LE, Wi-Fi UDP, or Replay.
+- ROWS: every integer 1 through 8 (authoritative `configAuthority.rows` synced).
+- Set all rows: CAP, VOLT, or RES (plus `MIXED`, `DEGRADED`/`FAULT`, `resyncRequired`, `rev <configRevision>`, and `ADSFAULT` indicators).
 - Row measurement modes: independent S1 through S8 selectors and one atomic
   Apply action.
 - Serial/BLE/Wi-Fi discovery and connect controls.

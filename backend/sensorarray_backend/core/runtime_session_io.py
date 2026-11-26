@@ -107,10 +107,54 @@ class RuntimeSessionIoMixin:
             if len(parsed_frames) != 1:
                 raise ValueError(f"session frame {frame.seq} did not produce exactly one valid measurement frame")
             parsed = parsed_frames[0]
-            if isinstance(parsed, MixedMeasurementFrame):
-                configured = frame.configuredRowProfile or tuple(
-                    mode if mode != "NONE" else "CAP" for mode in frame.row_mode_values()
+            parsed_mode = (
+                "MIXED"
+                if isinstance(parsed, MixedMeasurementFrame)
+                else ("CAP" if isinstance(parsed, CapacitanceFrame) else parsed.mode)
+            )
+            configured = frame.configuredRowProfile or (
+                tuple(mode if mode != "NONE" else "CAP" for mode in frame.row_mode_values())
+                if isinstance(parsed, MixedMeasurementFrame)
+                else (parsed_mode,) * 8
+            )
+            if parsed.identity is not None and parsed.identity.session and int(parsed.identity.revision) > 0:
+                from sensorarray_app.domain.config_identity import (
+                    ConfigurationSnapshotEvent,
+                    DomainTerminalStatus,
+                    FirmwareConfigIdentity,
                 )
+
+                ident = parsed.identity
+                authority = FirmwareConfigIdentity(
+                    sessionId=ident.session,
+                    bootId=ident.bootId,
+                    revision=ident.revision,
+                    appliedFrameBoundary=parsed.seq,
+                    modeGeneration=ident.modeGeneration,
+                    modeRequestId=ident.modeRequestId,
+                    rowsGeneration=ident.rowsGeneration,
+                    rowsRequestId=ident.rowsRequestId,
+                    profileGeneration=ident.profileGeneration,
+                    profileRequestId=ident.profileRequestId,
+                    state="CAPACITANCE" if parsed_mode == "CAP" else ("VOLTAGE" if parsed_mode == "VOLT" else ("RESISTANCE" if parsed_mode == "RES" else "TRANSITION")),
+                    mode=parsed_mode,
+                    rows=parsed.rows,
+                    profile=configured,
+                )
+                self.commands.apply_config_snapshot(
+                    ConfigurationSnapshotEvent(
+                        identity=authority,
+                        stateError=0,
+                        stateErrorHex="0x0",
+                        modeTerminal=DomainTerminalStatus(0, "none", 0, "0x0"),
+                        profileTerminal=DomainTerminalStatus(0, "none", 0, "0x0"),
+                        rowsTerminal=DomainTerminalStatus(0, "none", 0, "0x0"),
+                        sessionGeneration=import_session_generation,
+                        source="replay",
+                    )
+                )
+                self.matrixStore.install_authority(authority)
+            elif isinstance(parsed, MixedMeasurementFrame):
                 # Offline import is an authoritative replay boundary. It has
                 # no live STATE? transaction, so install the identities
                 # carried by the verified M/MR/K frame before admitting it.
@@ -135,7 +179,6 @@ class RuntimeSessionIoMixin:
                 )
             else:
                 mode = "CAP" if isinstance(parsed, CapacitanceFrame) else parsed.mode
-                configured = frame.configuredRowProfile or (mode,) * 8
                 mode_generation = None if isinstance(parsed, CapacitanceFrame) else parsed.generation
                 mode_request_id = None if isinstance(parsed, CapacitanceFrame) else parsed.requestId
                 rows_generation = parsed.generation if isinstance(parsed, CapacitanceFrame) else frame.rowsGeneration
@@ -178,66 +221,71 @@ class RuntimeSessionIoMixin:
         history = self.matrixStore.history
         frames: list[dict[str, Any]] = []
         for index in history.ordered_indices():
-            values = np.asarray(history.values[index, :], dtype=np.float64)
+            frame_idx = int(index)
+            mode = history.mode_for_frame(frame_idx)
+            values = np.asarray(history.values[frame_idx, :], dtype=np.float64)
             frames.append(
                 {
-                    "seq": int(history.seq[index]),
-                    "timeSeconds": _json_number(history.timeSeconds[index]),
-                    "deviceTimestampUs": _none_if_negative(history.deviceTimestampUs[index]),
-                    "hostWallTime": _json_number(history.hostWallTimes[index]),
+                    "seq": int(history.seq[frame_idx]),
+                    "timeSeconds": _json_number(history.timeSeconds[frame_idx]),
+                    "deviceTimestampUs": _none_if_negative(history.deviceTimestampUs[frame_idx]),
+                    "hostWallTime": _json_number(history.hostWallTimes[frame_idx]),
                     "hostReceivedUtc": (
-                        datetime.fromtimestamp(float(history.hostWallTimes[index]), timezone.utc).isoformat()
-                        if np.isfinite(history.hostWallTimes[index])
+                        datetime.fromtimestamp(float(history.hostWallTimes[frame_idx]), timezone.utc).isoformat()
+                        if np.isfinite(history.hostWallTimes[frame_idx])
                         else ""
                     ),
-                    "hostReceivedMonotonicNs": _none_if_negative(history.hostMonotonicNs[index]),
-                    "rows": int(history.rows[index]),
-                    "measurementMode": str(history.modes[index]),
-                    "frameKind": str(history.modes[index]),
-                    "unit": str(history.units[index]),
-                    "scale": int(history.scales[index]),
+                    "hostReceivedMonotonicNs": _none_if_negative(history.hostMonotonicNs[frame_idx]),
+                    "rows": int(history.rows[frame_idx]),
+                    "measurementMode": mode,
+                    "frameKind": mode,
+                    "unit": history.unit_for_frame(frame_idx),
+                    "scale": int(history.scales[frame_idx]),
                     "physicalValues": [_json_number(value) for value in values],
-                    "valuesPf": [_json_number(value) for value in values] if history.modes[index] == "CAP" else [None] * 64,
-                    "rawFixed": [_json_number(value) for value in history.rawFixed[index, :]],
-                    "valid": [bool(value) for value in history.valid[index, :].tolist()],
-                    "fresh": [bool(value) for value in history.fresh[index, :].tolist()],
-                    "freshKnown": [bool(value) for value in history.freshKnown[index, :].tolist()],
-                    "expected": [bool(value) for value in history.expected[index, :].tolist()],
-                    "expectedKnown": [bool(value) for value in history.expectedKnown[index, :].tolist()],
-                    "acquired": [bool(value) for value in history.acquired[index, :].tolist()],
-                    "acquiredKnown": [bool(value) for value in history.acquiredKnown[index, :].tolist()],
-                    "error": [bool(value) for value in history.error[index, :].tolist()],
-                    "errorCodes": [None if int(value) < 0 else int(value) for value in history.errorCodes[index, :]],
-                    "errorReasons": [str(value) for value in history.errorReasons[index, :]],
-                    "pga": [None if int(value) < 0 else int(value) for value in history.pga[index, :]],
-                    "pgaBypass": [bool(value) for value in history.pgaBypass[index, :].tolist()],
-                    "generation": None if int(history.generations[index]) < 0 else int(history.generations[index]),
-                    "requestId": None if int(history.requestIds[index]) < 0 else int(history.requestIds[index]),
-                    "connectionGeneration": int(history.connectionGenerations[index]),
-                    "bootId": _none_if_negative(history.bootIds[index]),
-                    "rowsGeneration": _none_if_negative(history.rowsGenerations[index]),
-                    "rowsRequestId": _none_if_negative(history.rowsRequestIds[index]),
-                    "modeGeneration": _none_if_negative(history.modeGenerations[index]),
-                    "modeRequestId": _none_if_negative(history.modeRequestIds[index]),
-                    "profileGeneration": _none_if_negative(history.profileGenerations[index]),
-                    "profileRequestId": _none_if_negative(history.profileRequestIds[index]),
-                    "configuredRowProfile": [str(value) for value in history.rowModes[index, :]],
-                    "wireRowProfile": str(history.wireProfiles[index] or "") or None,
-                    "rowModes": [str(value) for value in history.rowModes[index, :]],
-                    "rowUnits": [str(value) for value in history.rowUnits[index, :]],
-                    "rowScales": [int(value) for value in history.rowScales[index, :]],
+                    "valuesPf": [_json_number(value) for value in values] if mode == "CAP" else [None] * 64,
+                    "rawFixed": [_json_number(value) for value in history.rawFixed[frame_idx, :]],
+                    "valid": [bool(value) for value in history.valid[frame_idx, :].tolist()],
+                    "fresh": [bool(value) for value in history.fresh[frame_idx, :].tolist()],
+                    "freshKnown": [bool(value) for value in history.freshKnown[frame_idx, :].tolist()],
+                    "expected": [bool(value) for value in history.expected[frame_idx, :].tolist()],
+                    "expectedKnown": [bool(value) for value in history.expectedKnown[frame_idx, :].tolist()],
+                    "acquired": [bool(value) for value in history.acquired[frame_idx, :].tolist()],
+                    "acquiredKnown": [bool(value) for value in history.acquiredKnown[frame_idx, :].tolist()],
+                    "error": [bool(value) for value in history.error[frame_idx, :].tolist()],
+                    "errorCodes": [None if int(value) < 0 else int(value) for value in history.errorCodes[frame_idx, :]],
+                    "errorReasons": history.error_reasons_for_frame(frame_idx),
+                    "pga": [None if int(value) < 0 else int(value) for value in history.pga[frame_idx, :]],
+                    "pgaBypass": [bool(value) for value in history.pgaBypass[frame_idx, :].tolist()],
+                    "generation": None if int(history.generations[frame_idx]) < 0 else int(history.generations[frame_idx]),
+                    "requestId": None if int(history.requestIds[frame_idx]) < 0 else int(history.requestIds[frame_idx]),
+                    "connectionGeneration": int(history.connectionGenerations[frame_idx]),
+                    "bootId": _none_if_negative(history.bootIds[frame_idx]),
+                    "firmwareSession": history.firmware_session_for_frame(frame_idx),
+                    "configRevision": _none_if_negative(history.configRevisions[frame_idx]),
+                    "boundarySeq": _none_if_negative(history.boundarySeqs[frame_idx]),
+                    "rowsGeneration": _none_if_negative(history.rowsGenerations[frame_idx]),
+                    "rowsRequestId": _none_if_negative(history.rowsRequestIds[frame_idx]),
+                    "modeGeneration": _none_if_negative(history.modeGenerations[frame_idx]),
+                    "modeRequestId": _none_if_negative(history.modeRequestIds[frame_idx]),
+                    "profileGeneration": _none_if_negative(history.profileGenerations[frame_idx]),
+                    "profileRequestId": _none_if_negative(history.profileRequestIds[frame_idx]),
+                    "configuredRowProfile": [str(value) for value in history.rowModes[frame_idx, :]],
+                    "wireRowProfile": history.wire_profile_for_frame(frame_idx) or None,
+                    "rowModes": [str(value) for value in history.rowModes[frame_idx, :]],
+                    "rowUnits": [str(value) for value in history.rowUnits[frame_idx, :]],
+                    "rowScales": [int(value) for value in history.rowScales[frame_idx, :]],
                     "rail": {
-                        "railValid": bool(history.railValid[index]),
-                        "railFresh": bool(history.railFresh[index]),
-                        "railAge": _none_if_negative(history.railAge[index]),
-                        "avddUv": _none_if_negative(history.avddUv[index]),
-                        "avssUv": _none_if_signed_missing(history.avssUv[index]),
-                        "railSpanUv": _none_if_negative(history.railSpanUv[index]),
-                        "railSource": str(history.railSource[index]),
-                        "railReason": str(history.railReason[index]),
-                        "bootId": _none_if_negative(history.bootIds[index]),
+                        "railValid": bool(history.railValid[frame_idx]),
+                        "railFresh": bool(history.railFresh[frame_idx]),
+                        "railAge": _none_if_negative(history.railAge[frame_idx]),
+                        "avddUv": _none_if_negative(history.avddUv[frame_idx]),
+                        "avssUv": _none_if_signed_missing(history.avssUv[frame_idx]),
+                        "railSpanUv": _none_if_negative(history.railSpanUv[frame_idx]),
+                        "railSource": history.rail_source_for_frame(frame_idx),
+                        "railReason": history.rail_reason_for_frame(frame_idx),
+                        "bootId": _none_if_negative(history.railBootIds[frame_idx]),
                     },
-                    "source": str(history.sources[index] or "history"),
+                    "source": history.source_for_frame(frame_idx) or "history",
                 }
             )
         return frames

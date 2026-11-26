@@ -41,27 +41,31 @@ def frames_to_measurement_ascii_bytes(frames: list[SessionFrame]) -> bytes:
             row_mode if row_mode != "NONE" else "CAP" for row_mode in frame.row_mode_values()
         )
         if previous_rows is not None and rows != previous_rows:
+            rows_gen = int(frame.rowsGeneration if frame.rowsGeneration is not None else generation)
+            rows_rid = int(frame.rowsRequestId if frame.rowsRequestId is not None else request_id)
             # Geometry is independently transactional. Reconstruct the RAPP
             # boundary too, otherwise a replayed ROWS change can leave the
             # authoritative store gate at the previous geometry.
             out.extend(
-                f"RCMD,id={request_id},old={previous_rows},req={rows},generation={generation},status=accepted\n".encode(
+                f"RCMD,id={rows_rid},old={previous_rows},req={rows},generation={rows_gen},status=accepted\n".encode(
                     "ascii"
                 )
             )
             out.extend(
-                f"RAPP,id={request_id},seq={int(frame.seq)},old={previous_rows},new={rows},"
-                f"gen={generation},status=applied\n".encode("ascii")
+                f"RAPP,id={rows_rid},seq={int(frame.seq)},old={previous_rows},new={rows},"
+                f"gen={rows_gen},status=applied\n".encode("ascii")
             )
         if previous_mode is not None and mode != previous_mode and mode != "MIXED" and previous_mode != "MIXED":
+            mode_gen = int(frame.modeGeneration if frame.modeGeneration is not None else generation)
+            mode_rid = int(frame.modeRequestId if frame.modeRequestId is not None else request_id)
             # A homogeneous quantity change is a MODE=set-all transaction.
             # Its derived configured profile also changes, but that must not
             # be misreported as an independent ROWMODES transaction.
             out.extend(
-                f"MACK,id={request_id},old={previous_mode},new={mode},state=accepted\n".encode("ascii")
+                f"MACK,id={mode_rid},old={previous_mode},new={mode},state=accepted\n".encode("ascii")
             )
             out.extend(
-                f"MAPP,id={request_id},gen={generation},old={previous_mode},new={mode},"
+                f"MAPP,id={mode_rid},gen={mode_gen},old={previous_mode},new={mode},"
                 f"seq={int(frame.seq)},state=applied,transitionUs=0\n".encode("ascii")
             )
         elif previous_profile is not None and configured_profile != previous_profile:
@@ -76,6 +80,25 @@ def frames_to_measurement_ascii_bytes(frames: list[SessionFrame]) -> bytes:
                 f"RMAPP,id={profile_request_id},gen={profile_generation},seq={int(frame.seq)},"
                 f"profile={new_wire},state=applied\n".encode("ascii")
             )
+        has_v2_identity = bool(frame.firmwareSession) and frame.configRevision is not None and int(frame.configRevision) > 0
+        v2_boot_id = int(frame.bootId if frame.bootId is not None else 0)
+        mode_gen = int(frame.modeGeneration if frame.modeGeneration is not None else generation)
+        mode_rid = int(frame.modeRequestId if frame.modeRequestId is not None else request_id)
+        rows_gen = int(frame.rowsGeneration if frame.rowsGeneration is not None else generation)
+        rows_rid = int(frame.rowsRequestId if frame.rowsRequestId is not None else request_id)
+        prof_gen = int(frame.profileGeneration if frame.profileGeneration is not None else generation)
+        prof_rid = int(frame.profileRequestId if frame.profileRequestId is not None else request_id)
+        v2_header_suffix = (
+            f",session={frame.firmwareSession},bootId={v2_boot_id},rev={int(frame.configRevision)},"
+            f"mgen={mode_gen},mrid={mode_rid},rgen={rows_gen},rrid={rows_rid},pgen={prof_gen},prid={prof_rid}"
+            if has_v2_identity
+            else ""
+        )
+        v2_trailer_suffix = (
+            f",session={frame.firmwareSession},bootId={v2_boot_id},rev={int(frame.configRevision)}"
+            if has_v2_identity
+            else ""
+        )
         if mode == "CAP":
             fixed: list[int] = []
             for index in range(cells):
@@ -94,22 +117,23 @@ def frames_to_measurement_ascii_bytes(frames: list[SessionFrame]) -> bytes:
             secondary_mask = _device_row_mask(fresh, rows, 4, 8)
             row_mask = primary_mask | secondary_mask
             header = (
-                f"C,seq={int(frame.seq)},ts={timestamp_us},rows={rows},cells={cells},gen={generation},rid={request_id},"
+                f"C,seq={int(frame.seq)},ts={timestamp_us},rows={rows},cells={cells},gen={rows_gen},rid={rows_rid},"
                 f"rf={row_mask:02X},pf={primary_mask:02X},sf={secondary_mask:02X},"
                 f"expected={_bit_mask(expected, cells):016X},acquired={_bit_mask(acquired, cells):016X},"
-                f"bad=0/0/{int((~valid[:cells]).sum())},fmt=pf6,n={cells}\n"
+                f"bad=0/0/{int((~valid[:cells]).sum())},fmt=pf6,n={cells}{v2_header_suffix}\n"
             ).encode("ascii")
             body = bytearray(header)
             for line_index, start in enumerate(range(0, cells, 16)):
                 body.extend(f"D{line_index},{','.join(str(value) for value in fixed[start:start + 16])}\n".encode("ascii"))
-            trailer_identity = f"gen={generation},rid={request_id}"
+            trailer_identity = f"gen={rows_gen},rid={rows_rid}{v2_trailer_suffix}"
         elif mode in {"VOLT", "RES"}:
             unit = "V" if mode == "VOLT" else "ohm"
             scale = -6 if mode == "VOLT" else -3
             format_name = "uv-x" if mode == "VOLT" else "mohm-x"
             valid_mask = _bit_mask(valid, cells)
             fresh_mask = _bit_mask(fresh, cells)
-            error_mask = _bit_mask(error_codes >= 0, cells)
+            wire_error = (~valid) | (~np.isfinite(raw_fixed)) | (error_codes >= 0)
+            error_mask = _bit_mask(wire_error, cells)
             reference = "AVDD_AVSS" if mode == "VOLT" else "INTREF"
             rail = frame.rail or {}
             rail_valid = int(bool(rail.get("railValid", False)))
@@ -124,13 +148,13 @@ def frames_to_measurement_ascii_bytes(frames: list[SessionFrame]) -> bytes:
                 f"fresh={fresh_mask:016X},error={error_mask:016X},expected={_bit_mask(expected, cells):016X},"
                 f"acquired={_bit_mask(acquired, cells):016X},ref={reference},rail={rail_valid},age={rail_age},avdd={avdd},avss={avss},"
                 f"vexc=0,rref=0,dur=0,tr=0,gc=0,ov=0,aa=0,fb=0,ir=0,to=0,st=0,spi=0,fmt={format_name},"
-                f"n={cells},bad={int((~valid[:cells]).sum())}\n"
+                f"n={cells},bad={int((~valid[:cells]).sum())}{v2_header_suffix}\n"
             ).encode("ascii")
             body = bytearray(header)
             for line_index, start in enumerate(range(0, cells, 16)):
                 tokens: list[str] = []
                 for index in range(start, min(start + 16, cells)):
-                    if not bool(valid[index]) or not np.isfinite(raw_fixed[index]):
+                    if not bool(valid[index]) or not np.isfinite(raw_fixed[index]) or int(error_codes[index]) >= 0:
                         code = int(error_codes[index]) if int(error_codes[index]) >= 0 else 20
                         tokens.append(f"X{code & 0xFF:02X}")
                     else:
@@ -140,7 +164,7 @@ def frames_to_measurement_ascii_bytes(frames: list[SessionFrame]) -> bytes:
             for line_index, start in enumerate(range(0, cells, 16)):
                 packed = "".join(f"{(int(pga[index]) if int(pga[index]) in {0, 1, 2, 4, 8, 16, 32} else 1):02X}" for index in range(start, min(start + 16, cells)))
                 body.extend(f"P{line_index},{packed}\n".encode("ascii"))
-            trailer_identity = f"gen={mode_generation},rid={mode_request_id}"
+            trailer_identity = f"gen={mode_generation},rid={mode_request_id}{v2_trailer_suffix}"
         else:
             rows_generation = int(frame.rowsGeneration if frame.rowsGeneration is not None else generation)
             rows_request_id = int(frame.rowsRequestId if frame.rowsRequestId is not None else request_id)
@@ -153,10 +177,10 @@ def frames_to_measurement_ascii_bytes(frames: list[SessionFrame]) -> bytes:
             header = (
                 f"M,seq={int(frame.seq)},ts={timestamp_us},rows={rows},cells={cells},rgen={rows_generation},"
                 f"rrid={rows_request_id},pgen={profile_generation},prid={profile_request_id},profile={wire_profile},"
-                f"expected={_bit_mask(expected, cells):016X},acquired={_bit_mask(acquired, cells):016X},fmt=mix1\n"
+                f"expected={_bit_mask(expected, cells):016X},acquired={_bit_mask(acquired, cells):016X},fmt=mix1{v2_header_suffix}\n"
             ).encode("ascii")
             body = bytearray(header)
-            errors = frame.error_values()
+            wire_error = (~valid) | (~np.isfinite(raw_fixed)) | (error_codes >= 0) | frame.error_values()
             for row_index in range(rows):
                 start = row_index * 8
                 row_mode = row_modes[row_index]
@@ -168,12 +192,12 @@ def frames_to_measurement_ascii_bytes(frames: list[SessionFrame]) -> bytes:
                 fmt = {"CAP": "pf6", "VOLT": "uv-x", "RES": "mohm-x"}[row_mode]
                 row_valid = _bit_mask(valid[start : start + 8], 8)
                 row_fresh = _bit_mask(fresh[start : start + 8], 8)
-                row_error = _bit_mask(errors[start : start + 8], 8)
+                row_error = _bit_mask(wire_error[start : start + 8], 8)
                 row_expected = _bit_mask(expected[start : start + 8], 8)
                 row_acquired = _bit_mask(acquired[start : start + 8], 8)
                 tokens: list[str] = []
                 for cell_index in range(start, start + 8):
-                    if not bool(valid[cell_index]) or not np.isfinite(raw_fixed[cell_index]):
+                    if bool(wire_error[cell_index]):
                         code = int(error_codes[cell_index]) if int(error_codes[cell_index]) >= 0 else 0x14
                         tokens.append(f"X{code & 0xFF:02X}")
                     else:
@@ -186,7 +210,7 @@ def frames_to_measurement_ascii_bytes(frames: list[SessionFrame]) -> bytes:
                     ).encode("ascii")
                 )
             trailer_identity = (
-                f"rgen={rows_generation},rrid={rows_request_id},pgen={profile_generation},prid={profile_request_id}"
+                f"rgen={rows_generation},rrid={rows_request_id},pgen={profile_generation},prid={profile_request_id}{v2_trailer_suffix}"
             )
         crc = crc32_reflected(bytes(body))
         body.extend(f"K,seq={int(frame.seq)},{trailer_identity},crc={crc:08X}\n".encode("ascii"))
@@ -237,11 +261,13 @@ def _wire_acquisition_masks(frame: SessionFrame, cells: int) -> tuple[np.ndarray
     acquired = frame.acquired_values()
     expected_known = frame.expected_known_values()
     acquired_known = frame.acquired_known_values()
-    wire_expected = expected & expected_known
-    wire_acquired = acquired & acquired_known
-    # Acquired implies expected in the 8045 contract.  If a legacy migration
-    # knows acquisition but not the expected bit, this implication is factual
-    # and is the only safe representable wire form.
+    valid = np.asarray(frame.valid, dtype=bool).reshape(64)
+    fresh = frame.fresh_values()
+    wire_acquired = np.where(acquired_known, acquired, valid | fresh)
+    wire_expected = np.where(expected_known, expected, wire_acquired)
+    # Acquired implies expected in the 8045 contract. If a legacy migration
+    # knows acquisition (or validity/freshness) without the expected bit, this
+    # implication is factual and keeps valid <= acquired <= expected consistent.
     wire_expected |= wire_acquired
     active = np.zeros(64, dtype=bool)
     active[:cells] = True

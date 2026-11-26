@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import math
@@ -22,54 +23,94 @@ class RawRecordingWriter:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.queue: queue.Queue[bytes | None] = queue.Queue(maxsize=4096)
+        self._closed = threading.Event()
         self._thread = threading.Thread(target=self._run, name="SensorArrayRawRecorder", daemon=True)
         self._thread.start()
 
     def write(self, payload: bytes) -> None:
+        if self._closed.is_set():
+            return
         try:
             self.queue.put_nowait(bytes(payload))
         except queue.Full:
             pass
 
     def close(self) -> None:
-        self.queue.put(None)
+        self._closed.set()
+        try:
+            self.queue.put(None, timeout=0.5)
+        except queue.Full:
+            # Make room for sentinel if queue is saturated so close never deadlocks.
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.queue.put_nowait(None)
+            except queue.Full:
+                pass
         self._thread.join(timeout=2.0)
 
     def _run(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("ab") as handle:
+        handle = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            handle = self.path.open("ab")
             while True:
                 item = self.queue.get()
-                if item is None:
-                    return
-                handle.write(item)
+                try:
+                    if item is None:
+                        handle.flush()
+                        return
+                    handle.write(item)
+                finally:
+                    self.queue.task_done()
+        except Exception:
+            return
+        finally:
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+
+
+@dataclass
+class _RecordingContext:
+    sessionId: str
+    directory: Path
+    queue: queue.Queue[tuple[str, dict[str, Any]] | None]
+    startedAt: str
+    customMetadata: dict[str, Any] = field(default_factory=dict)
+    receivedFrames: int = 0
+    writtenFrames: int = 0
+    writtenEvents: int = 0
+    droppedFrames: int = 0
+    pendingGapCount: int = 0
+    pendingGapFirstSeq: int | None = None
+    pendingGapLastSeq: int | None = None
+    pendingGapBootId: int | None = None
+    pendingGapConnectionGeneration: int | None = None
+    error: str = ""
+    finishedAt: str | None = None
 
 
 class ScientificRecorder:
-    """Loss-accounted, UI-independent writer for accepted logical frames.
-
-    One recording remains open across temporary transport reconnects. Device
-    reboot and transport gap records are written to the event stream so a
-    repeated sequence number can never be mistaken for continuous acquisition.
-    """
+    """Loss-accounted, per-session isolated writer for accepted logical frames."""
 
     def __init__(self, queue_size: int = 8192):
         self.queueSize = max(64, int(queue_size))
-        self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=self.queueSize)
-        self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
+        self._thread: threading.Thread | None = None
+        self._context: _RecordingContext | None = None
         self.state = "NOT_RECORDING"
+        # Preserve top-level last-known fields for snapshot/metrics compatibility.
         self.sessionId: str | None = None
         self.directory: Path | None = None
         self.receivedFrames = 0
         self.writtenFrames = 0
         self.writtenEvents = 0
         self.droppedFrames = 0
-        self._pendingGapCount = 0
-        self._pendingGapFirstSeq: int | None = None
-        self._pendingGapLastSeq: int | None = None
-        self._pendingGapBootId: int | None = None
-        self._pendingGapConnectionGeneration: int | None = None
         self.error = ""
         self.startedAt: str | None = None
         self.finishedAt: str | None = None
@@ -78,6 +119,8 @@ class ScientificRecorder:
         with self._lock:
             if self.state in {"RECORDING", "FINALIZING"}:
                 raise RuntimeError("scientific recording is already active")
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("previous recording writer thread is still shutting down")
             target = Path(directory).expanduser()
             session_id = str(uuid.uuid4())
             if target.suffix:
@@ -85,29 +128,42 @@ class ScientificRecorder:
             else:
                 target = target / f"sensorarray-recording-{session_id}"
             target.mkdir(parents=True, exist_ok=False)
-            self._queue = queue.Queue(maxsize=self.queueSize)
+            started_at = datetime.now(timezone.utc).isoformat()
+            custom_meta = dict(metadata or {})
+            ctx = _RecordingContext(
+                sessionId=session_id,
+                directory=target,
+                queue=queue.Queue(maxsize=self.queueSize),
+                startedAt=started_at,
+                customMetadata=custom_meta,
+            )
+            self._context = ctx
             self.sessionId = session_id
             self.directory = target
             self.receivedFrames = 0
             self.writtenFrames = 0
             self.writtenEvents = 0
             self.droppedFrames = 0
-            self._clear_pending_gap()
             self.error = ""
-            self.startedAt = datetime.now(timezone.utc).isoformat()
+            self.startedAt = started_at
             self.finishedAt = None
             _write_json(
                 target / "metadata.json",
                 {
+                    **custom_meta,
                     "schemaVersion": SESSION_SCHEMA_VERSION,
                     "sessionId": session_id,
-                    "startedAt": self.startedAt,
+                    "startedAt": started_at,
                     "clean": False,
-                    **dict(metadata or {}),
                 },
             )
             self.state = "RECORDING"
-            self._thread = threading.Thread(target=self._run, name="SensorArrayScientificRecorder", daemon=True)
+            self._thread = threading.Thread(
+                target=self._thread_entry,
+                args=(ctx,),
+                name="SensorArrayScientificRecorder",
+                daemon=True,
+            )
             self._thread.start()
             return self.snapshot()
 
@@ -119,75 +175,81 @@ class ScientificRecorder:
         rail: dict[str, Any] | None = None,
     ) -> bool:
         with self._lock:
-            if self.state != "RECORDING" or self.sessionId is None:
+            ctx = self._context
+            if self.state != "RECORDING" or ctx is None:
                 return False
-            self.receivedFrames += 1
+            ctx.receivedFrames += 1
+            self.receivedFrames = ctx.receivedFrames
             payload = frame_to_v3_record(
                 frame,
-                session_id=self.sessionId,
+                session_id=ctx.sessionId,
                 configured_row_profile=configured_row_profile,
                 rail=rail,
             )
-            if self._pendingGapCount and not self._flush_pending_gap_nowait():
-                self._note_frame_drop(payload)
+            if ctx.pendingGapCount and not self._flush_pending_gap_nowait(ctx):
+                self._note_frame_drop(ctx, payload)
                 return False
             try:
-                self._queue.put_nowait(("frame", payload))
+                ctx.queue.put_nowait(("frame", payload))
                 return True
             except queue.Full:
-                self._note_frame_drop(payload)
+                self._note_frame_drop(ctx, payload)
                 return False
 
     def record_event(self, kind: str, details: dict[str, Any] | None = None) -> bool:
         with self._lock:
-            if self.state != "RECORDING" or self.sessionId is None:
+            ctx = self._context
+            if self.state != "RECORDING" or ctx is None:
                 return False
-            if self._pendingGapCount and not self._flush_pending_gap_nowait():
-                self.error = "recording queue full while writing lifecycle event after a frame gap"
+            if ctx.pendingGapCount and not self._flush_pending_gap_nowait(ctx):
+                ctx.error = "recording queue full while writing lifecycle event after a frame gap"
+                self.error = ctx.error
                 self.state = "ERROR"
                 return False
             payload = {
                 "schemaVersion": SESSION_SCHEMA_VERSION,
-                "sessionId": self.sessionId,
+                "sessionId": ctx.sessionId,
                 "kind": str(kind),
                 "hostTimestampUtc": datetime.now(timezone.utc).isoformat(),
                 "hostMonotonicNs": time.monotonic_ns(),
                 **dict(details or {}),
             }
             try:
-                self._queue.put_nowait(("event", payload))
+                ctx.queue.put_nowait(("event", payload))
                 return True
             except queue.Full:
-                # Event loss makes the scientific timeline ambiguous. Surface
-                # it as a recorder error rather than hiding it as a frame drop.
-                self.error = "recording queue full while writing lifecycle event"
+                ctx.error = "recording queue full while writing lifecycle event"
+                self.error = ctx.error
                 self.state = "ERROR"
                 return False
 
     def stop(self, timeout: float = 10.0) -> dict[str, Any]:
         with self._lock:
-            if self.state == "NOT_RECORDING":
+            ctx = self._context
+            if self.state == "NOT_RECORDING" or ctx is None:
                 return self.snapshot()
             if self.state not in {"RECORDING", "ERROR"}:
                 raise RuntimeError(f"cannot stop recorder from state {self.state}")
             self.state = "FINALIZING"
-            pending_gap = self._pending_gap_payload()
+            pending_gap = self._pending_gap_payload(ctx)
         if pending_gap is not None:
             try:
-                self._queue.put(("event", pending_gap), timeout=2.0)
+                ctx.queue.put(("event", pending_gap), timeout=2.0)
                 with self._lock:
-                    self._clear_pending_gap()
+                    self._clear_pending_gap(ctx)
             except queue.Full:
                 with self._lock:
                     self.state = "ERROR"
-                    self.error = "recording gap event could not be finalized"
+                    ctx.error = "recording gap event could not be finalized"
+                    self.error = ctx.error
                 return self.snapshot()
         try:
-            self._queue.put(None, timeout=2.0)
+            ctx.queue.put(None, timeout=2.0)
         except queue.Full:
             with self._lock:
                 self.state = "ERROR"
-                self.error = "recording queue could not be finalized"
+                ctx.error = "recording queue could not be finalized"
+                self.error = ctx.error
             return self.snapshot()
         thread = self._thread
         if thread is not None:
@@ -195,42 +257,55 @@ class ScientificRecorder:
         with self._lock:
             if thread is not None and thread.is_alive():
                 self.state = "ERROR"
-                self.error = "recording writer did not stop before timeout"
-            elif self.error:
+                ctx.error = "recording writer did not stop before timeout"
+            elif ctx.error:
                 self.state = "ERROR"
             else:
                 self.state = "NOT_RECORDING"
-            self.finishedAt = datetime.now(timezone.utc).isoformat()
-            self._finalize_metadata(clean=self.state == "NOT_RECORDING")
+            self.error = ctx.error
+            ctx.finishedAt = datetime.now(timezone.utc).isoformat()
+            self.finishedAt = ctx.finishedAt
+            self._finalize_metadata(ctx, clean=self.state == "NOT_RECORDING")
             return self.snapshot()
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            ctx = self._context
             return {
                 "state": self.state,
                 "schemaVersion": SESSION_SCHEMA_VERSION,
-                "sessionId": self.sessionId,
-                "directory": str(self.directory) if self.directory is not None else None,
-                "receivedFrames": self.receivedFrames,
-                "writtenFrames": self.writtenFrames,
-                "writtenEvents": self.writtenEvents,
-                "queueDepth": self._queue.qsize(),
+                "sessionId": ctx.sessionId if ctx else self.sessionId,
+                "directory": str(ctx.directory) if ctx else (str(self.directory) if self.directory else None),
+                "receivedFrames": ctx.receivedFrames if ctx else self.receivedFrames,
+                "writtenFrames": ctx.writtenFrames if ctx else self.writtenFrames,
+                "writtenEvents": ctx.writtenEvents if ctx else self.writtenEvents,
+                "queueDepth": ctx.queue.qsize() if ctx else 0,
                 "queueCapacity": self.queueSize,
-                "droppedFrames": self.droppedFrames,
-                "pendingGapFrames": self._pendingGapCount,
-                "error": self.error,
-                "startedAt": self.startedAt,
-                "finishedAt": self.finishedAt,
+                "droppedFrames": ctx.droppedFrames if ctx else self.droppedFrames,
+                "pendingGapFrames": ctx.pendingGapCount if ctx else 0,
+                "error": ctx.error if ctx else self.error,
+                "startedAt": ctx.startedAt if ctx else self.startedAt,
+                "finishedAt": ctx.finishedAt if ctx else self.finishedAt,
             }
 
-    def _run(self) -> None:
-        assert self.directory is not None
+    def _thread_entry(self, ctx: _RecordingContext) -> None:
         try:
-            with (self.directory / "frames.jsonl").open("a", encoding="utf-8", newline="\n") as frames_handle, (
-                self.directory / "events.jsonl"
+            self._run(ctx)
+        except TypeError:
+            # Preserve compatibility when tests replace `_run` with a zero-arg callable.
+            self._run()
+
+    def _run(self, ctx: _RecordingContext | None = None) -> None:
+        if ctx is None:
+            ctx = self._context
+        if ctx is None:
+            return
+        try:
+            with (ctx.directory / "frames.jsonl").open("a", encoding="utf-8", newline="\n") as frames_handle, (
+                ctx.directory / "events.jsonl"
             ).open("a", encoding="utf-8", newline="\n") as events_handle:
                 while True:
-                    item = self._queue.get()
+                    item = ctx.queue.get()
                     try:
                         if item is None:
                             frames_handle.flush()
@@ -240,80 +315,89 @@ class ScientificRecorder:
                         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
                         if kind == "frame":
                             frames_handle.write(encoded)
-                            self.writtenFrames += 1
+                            ctx.writtenFrames += 1
+                            with self._lock:
+                                if self._context is ctx:
+                                    self.writtenFrames = ctx.writtenFrames
                         else:
                             events_handle.write(encoded)
-                            self.writtenEvents += 1
+                            ctx.writtenEvents += 1
+                            with self._lock:
+                                if self._context is ctx:
+                                    self.writtenEvents = ctx.writtenEvents
                     finally:
-                        self._queue.task_done()
+                        ctx.queue.task_done()
         except Exception as exc:  # pragma: no cover - exercised with I/O fault injection
             with self._lock:
-                self.error = str(exc)
-                self.state = "ERROR"
+                ctx.error = str(exc)
+                if self._context is ctx:
+                    self.error = ctx.error
+                    self.state = "ERROR"
 
-    def _finalize_metadata(self, *, clean: bool) -> None:
-        if self.directory is None or self.sessionId is None:
-            return
+    def _finalize_metadata(self, ctx: _RecordingContext, *, clean: bool) -> None:
         _write_json(
-            self.directory / "metadata.json",
+            ctx.directory / "metadata.json",
             {
+                **ctx.customMetadata,
                 "schemaVersion": SESSION_SCHEMA_VERSION,
-                "sessionId": self.sessionId,
-                "startedAt": self.startedAt,
-                "finishedAt": self.finishedAt,
+                "sessionId": ctx.sessionId,
+                "startedAt": ctx.startedAt,
+                "finishedAt": ctx.finishedAt,
                 "clean": bool(clean),
-                "receivedFrames": self.receivedFrames,
-                "writtenFrames": self.writtenFrames,
-                "writtenEvents": self.writtenEvents,
-                "droppedFrames": self.droppedFrames,
-                "pendingGapFrames": self._pendingGapCount,
-                "error": self.error,
+                "receivedFrames": ctx.receivedFrames,
+                "writtenFrames": ctx.writtenFrames,
+                "writtenEvents": ctx.writtenEvents,
+                "droppedFrames": ctx.droppedFrames,
+                "pendingGapFrames": ctx.pendingGapCount,
+                "error": ctx.error,
             },
         )
 
-    def _note_frame_drop(self, payload: dict[str, Any]) -> None:
-        self.droppedFrames += 1
-        self._pendingGapCount += 1
+    def _note_frame_drop(self, ctx: _RecordingContext, payload: dict[str, Any]) -> None:
+        ctx.droppedFrames += 1
+        self.droppedFrames = ctx.droppedFrames
+        ctx.pendingGapCount += 1
         sequence = _optional_int(payload.get("seq"))
-        if self._pendingGapFirstSeq is None:
-            self._pendingGapFirstSeq = sequence
-            self._pendingGapBootId = _optional_int(payload.get("bootId"))
-            self._pendingGapConnectionGeneration = _optional_int(payload.get("connectionGeneration"))
-        self._pendingGapLastSeq = sequence
+        if ctx.pendingGapFirstSeq is None:
+            ctx.pendingGapFirstSeq = sequence
+            ctx.pendingGapBootId = _optional_int(payload.get("bootId"))
+            ctx.pendingGapConnectionGeneration = _optional_int(payload.get("connectionGeneration"))
+        ctx.pendingGapLastSeq = sequence
 
-    def _pending_gap_payload(self) -> dict[str, Any] | None:
-        if self._pendingGapCount <= 0 or self.sessionId is None:
+    def _pending_gap_payload(self, ctx: _RecordingContext) -> dict[str, Any] | None:
+        if ctx.pendingGapCount <= 0:
             return None
         return {
             "schemaVersion": SESSION_SCHEMA_VERSION,
-            "sessionId": self.sessionId,
+            "sessionId": ctx.sessionId,
             "kind": "RECORDING_GAP",
             "hostTimestampUtc": datetime.now(timezone.utc).isoformat(),
             "hostMonotonicNs": time.monotonic_ns(),
-            "droppedFrames": self._pendingGapCount,
-            "firstSeq": self._pendingGapFirstSeq,
-            "lastSeq": self._pendingGapLastSeq,
-            "bootId": self._pendingGapBootId,
-            "connectionGeneration": self._pendingGapConnectionGeneration,
+            "droppedFrames": ctx.pendingGapCount,
+            "firstSeq": ctx.pendingGapFirstSeq,
+            "lastSeq": ctx.pendingGapLastSeq,
+            "bootId": ctx.pendingGapBootId,
+            "connectionGeneration": ctx.pendingGapConnectionGeneration,
         }
 
-    def _flush_pending_gap_nowait(self) -> bool:
-        payload = self._pending_gap_payload()
+    def _flush_pending_gap_nowait(self, ctx: _RecordingContext) -> bool:
+        payload = self._pending_gap_payload(ctx)
         if payload is None:
             return True
         try:
-            self._queue.put_nowait(("event", payload))
+            ctx.queue.put_nowait(("event", payload))
         except queue.Full:
             return False
-        self._clear_pending_gap()
+        self._clear_pending_gap(ctx)
         return True
 
-    def _clear_pending_gap(self) -> None:
-        self._pendingGapCount = 0
-        self._pendingGapFirstSeq = None
-        self._pendingGapLastSeq = None
-        self._pendingGapBootId = None
-        self._pendingGapConnectionGeneration = None
+    @staticmethod
+    def _clear_pending_gap(ctx: _RecordingContext) -> None:
+        ctx.pendingGapCount = 0
+        ctx.pendingGapFirstSeq = None
+        ctx.pendingGapLastSeq = None
+        ctx.pendingGapBootId = None
+        ctx.pendingGapConnectionGeneration = None
 
 
 def frame_to_v3_record(
@@ -344,6 +428,7 @@ def frame_to_v3_record(
     rows_generation = rows_request_id = mode_generation = mode_request_id = None
     profile_generation = profile_request_id = None
     wire_profile = None
+    identity = getattr(frame, "identity", None)
 
     if isinstance(frame, CapacitanceFrame):
         frame_kind = "CAP"
@@ -382,9 +467,6 @@ def frame_to_v3_record(
         mode_generation = frame.generation
         mode_request_id = frame.requestId
         masks_known = bool(frame.acquisitionMasksKnown)
-        # A V/R frame carries the exact rail sample used for that conversion.
-        # It is more authoritative than a later global telemetry snapshot and
-        # must win when both dictionaries expose the same canonical keys.
         rail = {
             **dict(rail or {}),
             "railValid": frame.railValid,
@@ -424,6 +506,14 @@ def frame_to_v3_record(
                 pga[start:stop] = np.asarray(row_frame.pgaValues, dtype=np.int16)
                 pga_bypass[start:stop] = np.asarray(row_frame.pgaBypassMask, dtype=bool)
 
+    if identity is not None:
+        rows_generation = rows_generation if rows_generation is not None else identity.rowsGeneration
+        rows_request_id = rows_request_id if rows_request_id is not None else identity.rowsRequestId
+        mode_generation = mode_generation if mode_generation is not None else identity.modeGeneration
+        mode_request_id = mode_request_id if mode_request_id is not None else identity.modeRequestId
+        profile_generation = profile_generation if profile_generation is not None else identity.profileGeneration
+        profile_request_id = profile_request_id if profile_request_id is not None else identity.profileRequestId
+
     expected[:cells] = np.asarray(frame.expectedMask, dtype=bool).reshape(cells)
     acquired[:cells] = np.asarray(frame.acquiredMask, dtype=bool).reshape(cells)
     configured = list(configured_row_profile) if configured_row_profile is not None else [
@@ -443,6 +533,8 @@ def frame_to_v3_record(
         {
             "schemaVersion": SESSION_SCHEMA_VERSION,
             "sessionId": session_id,
+            "firmwareSession": identity.session if identity is not None else "",
+            "configRevision": identity.revision if identity is not None else None,
             "connectionGeneration": int(frame.connectionGeneration),
             "bootId": frame.bootId,
             "deviceTimestampUs": int(frame.timestampUs),

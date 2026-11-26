@@ -139,4 +139,32 @@ describe("MeasurementModeControl state", () => {
     expect(html).toContain("CAP is unavailable while FDC shutdown is active");
     expect(html).toContain("Restart the device to reinitialise FDC frontends before selecting CAP");
   });
+
+  it("displays NONE without highlighting CAP when firmware is in SAFE state", () => {
+    const snapshot = createBackendSnapshot({ mode: "CAP" });
+    snapshot.measurement.deviceState = "SAFE";
+    snapshot.measurement.transitionState = "error";
+    snapshot.measurement.error = "Device state=SAFE, mode=NONE, err=0x106";
+    snapshot.configAuthority = {
+      known: true,
+      sessionId: "1122334455667788",
+      bootId: 2,
+      revision: 3,
+      appliedFrameBoundary: 15,
+      state: "SAFE",
+      mode: "NONE",
+      rows: 8,
+      profile: Array.from({ length: 8 }, () => "CAP")
+    };
+    const html = renderToStaticMarkup(createElement(MeasurementModeControl, {
+      client: {} as never,
+      snapshot,
+      setupProfile: defaultSetupProfile("."),
+      onSetupProfileChange: () => undefined,
+      onError: () => undefined
+    }));
+    expect(html).toContain(">NONE<");
+    expect(html).toContain("Device reported SAFE state (no active measurement mode)");
+    expect(html).not.toContain('aria-pressed="true"');
+  });
 });

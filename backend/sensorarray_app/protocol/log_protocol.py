@@ -39,9 +39,10 @@ class TextLogProtocol:
             category=_log_category(tag, envelope.source),
             connectionGeneration=envelope.connectionGeneration,
             bootId=envelope.bootId,
+            ownerToken=envelope.ownerToken,
         )
         events: list[Any] = [record]
-        events.extend(decode_status_and_telemetry_events(tag, fields, envelope))
+        events.extend(decode_status_and_telemetry_events(tag, fields, envelope, line))
         events.extend(decode_command_transaction_events(tag, fields, envelope, line))
         return events
 

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from sensorarray_app.constants import FDC_CIRCUIT_OFFSET_PF
+from sensorarray_app.domain.config_identity import FrameIdentity
 from sensorarray_app.domain.models import (
     LogRecord,
     MixedMeasurementFrame,
@@ -19,13 +20,26 @@ from sensorarray_app.protocol.measurement_ascii import (
     VALID_PGA_LITERALS,
     firmware_cell_error_reason,
 )
-
+from sensorarray_app.protocol.wire_validation import (
+    U32_MAX,
+    U64_MAX,
+    WireError,
+    bounded_int,
+    cap_fixed,
+    field_int,
+    hex_mask,
+    measurement_fixed,
+    parse_header_identity,
+    strict_fields,
+    verify_trailer_identity,
+)
 
 HEADER_RE = re.compile(r"^M,")
 ROW_RE = re.compile(r"^MR,")
 TRAILER_RE = re.compile(r"^K,")
 X_TOKEN_RE = re.compile(r"^X([0-9A-Fa-f]{2})$")
 PENDING_TIMEOUT_NS = 2_000_000_000
+MAX_LINE_BYTES = 4096
 ROW_CELLS = 8
 MODE_WIRE = {
     "CAP": ("pF", -6, "pf6"),
@@ -66,6 +80,7 @@ class _PendingMixedFrame:
     expectedBits: int
     acquiredBits: int
     startMonotonicNs: int
+    identity: FrameIdentity | None = None
     rowLines: dict[int, bytes] = field(default_factory=dict)
     rowLineOrder: list[bytes] = field(default_factory=list)
     rowFrames: dict[int, RowMeasurement] = field(default_factory=dict)
@@ -78,29 +93,13 @@ class _PendingMixedFrame:
 
 
 class MixedMeasurementAsciiParser:
-    """Strict atomic parser for heterogeneous ``M/MR/K`` frames.
-
-    Canonical wire schema::
-
-        M,seq=1,ts=2,rows=2,cells=16,rgen=3,rrid=4,
-          pgen=5,prid=6,profile=RVVCCVVR,fmt=mix1
-        MR,s=1,m=RES,unit=ohm,scale=-3,valid=FF,fresh=FF,
-          error=00,fmt=mohm-x,D=...,...
-        MR,s=2,m=VOLT,unit=V,scale=-6,...,fmt=uv-x,D=...,...
-        K,seq=1,rgen=3,rrid=4,pgen=5,prid=6,crc=12345678
-
-    This is the exact schema emitted by firmware 8045e9e9.  The wire profile
-    always has eight characters, with C/V/R in the active prefix and N in the
-    inactive suffix.  Physical row records may be routed by ``s`` rather than
-    arrival order, but must be unique and complete.  CRC covers the exact M
-    and MR bytes in arrival order including LF, with CRLF normalised to LF,
-    and excludes K.
-    """
+    """Strict atomic parser for heterogeneous ``M/MR/K`` frames."""
 
     name = "MixedMeasurementAsciiProtocol"
 
-    def __init__(self, circuitOffsetPf: float = FDC_CIRCUIT_OFFSET_PF):
+    def __init__(self, circuitOffsetPf: float = FDC_CIRCUIT_OFFSET_PF, *, require_identity: bool = False):
         self.circuitOffsetPf = float(circuitOffsetPf)
+        self.require_identity = bool(require_identity)
         self._lineBuffer = bytearray()
         self._pending: _PendingMixedFrame | None = None
         self.stats = MixedAsciiStats()
@@ -112,12 +111,18 @@ class MixedMeasurementAsciiParser:
     def feed(self, envelope: TransportEnvelope) -> list[MixedMeasurementFrame | LogRecord | ParserErrorEvent]:
         events: list[MixedMeasurementFrame | LogRecord | ParserErrorEvent] = []
         self._lineBuffer.extend(envelope.rawPayload)
+        if len(self._lineBuffer) > MAX_LINE_BYTES * 8 and b"\n" not in self._lineBuffer:
+            self._lineBuffer.clear()
+            return [self._reject_or_pending("line_too_long", "unterminated M line exceeded buffer limit", envelope)]
         while True:
             newlineIndex = self._lineBuffer.find(b"\n")
             if newlineIndex < 0:
                 break
             rawLine = bytes(self._lineBuffer[: newlineIndex + 1])
             del self._lineBuffer[: newlineIndex + 1]
+            if len(rawLine) > MAX_LINE_BYTES:
+                events.append(self._reject_or_pending("line_too_long", "M line exceeded 4096 bytes", envelope, rawLine[:256]))
+                continue
             events.extend(self.feed_line(rawLine, envelope))
         events.extend(self.check_timeout(envelope.receivedMonotonicNs, envelope))
         return events
@@ -131,9 +136,7 @@ class MixedMeasurementAsciiParser:
             line = rawLine.rstrip(b"\r\n").decode("ascii", errors="strict")
         except UnicodeDecodeError:
             self.stats.strictAsciiFailures += 1
-            if self._pending is not None:
-                return [self._reject_pending("strict_ascii", "non-ASCII byte in M/MR/K stream", envelope)]
-            return [self._reject("strict_ascii", "non-ASCII byte in M/MR/K stream", envelope, rawLine)]
+            return [self._reject_or_pending("strict_ascii", "non-ASCII byte in M/MR/K stream", envelope, rawLine)]
 
         if HEADER_RE.match(line):
             events: list[MixedMeasurementFrame | LogRecord | ParserErrorEvent] = []
@@ -189,34 +192,32 @@ class MixedMeasurementAsciiParser:
         rawLine: bytes,
         envelope: TransportEnvelope,
     ) -> _PendingMixedFrame | ParserErrorEvent:
-        fields = _parse_key_values(line)
         try:
-            seq = _decimal(fields, "seq")
-            timestampUs = _decimal(fields, "ts")
-            rows = _decimal(fields, "rows")
-            cells = _decimal(fields, "cells")
-            rowsGeneration = _decimal(fields, "rgen")
-            rowsRequestId = _decimal(fields, "rrid")
-            profileGeneration = _decimal(fields, "pgen")
-            profileRequestId = _decimal(fields, "prid")
+            fields = strict_fields(line)
+            seq = field_int(fields, "seq", 0, U32_MAX)
+            timestampUs = field_int(fields, "ts", 0, U64_MAX)
+            rows = field_int(fields, "rows", 1, 8)
+            cells = field_int(fields, "cells", 1, 64)
+            rowsGeneration = field_int(fields, "rgen", 0, U32_MAX)
+            rowsRequestId = field_int(fields, "rrid", 0, U32_MAX)
+            profileGeneration = field_int(fields, "pgen", 0, U32_MAX)
+            profileRequestId = field_int(fields, "prid", 0, U32_MAX)
             profile = normalize_wire_mixed_profile(fields["profile"], rows)
-            expectedBits = _hex(fields, "expected", width=16)
-            acquiredBits = _hex(fields, "acquired", width=16)
+            expectedBits = hex_mask(fields, "expected", 16)
+            acquiredBits = hex_mask(fields, "acquired", 16)
+            if fields.get("fmt") != "mix1":
+                raise WireError("header_format_mismatch", "M header requires fmt=mix1")
+            identity = parse_header_identity(fields, kind="M")
+            if self.require_identity and identity is None:
+                raise WireError("identity_required", "v2 protocol requires M header identity extension")
+        except WireError as exc:
+            reason = "bad_m_header" if exc.reason in {"missing_field", "bad_integer", "integer_range", "bad_mask", "bad_token", "duplicate_field"} else exc.reason
+            return self._reject(reason, exc.detail, envelope, rawLine)
         except (KeyError, ValueError) as exc:
             return self._reject("bad_m_header", f"invalid M header fields: {exc}", envelope, rawLine)
-        if not (1 <= rows <= 8):
-            return self._reject("bad_rows", f"rows out of range: {rows}", envelope, rawLine)
+
         if cells != rows * ROW_CELLS:
             return self._reject("bad_cells", f"cells must equal rows*8 ({rows * ROW_CELLS})", envelope, rawLine)
-        if fields.get("fmt") != "mix1":
-            return self._reject(
-                "header_format_mismatch",
-                "M header requires fmt=mix1",
-                envelope,
-                rawLine,
-            )
-        if min(seq, timestampUs, rowsGeneration, rowsRequestId, profileGeneration, profileRequestId) < 0:
-            return self._reject("negative_identity", "M identities and timestamp must be non-negative", envelope, rawLine)
         activeBits = (1 << cells) - 1 if cells < 64 else (1 << 64) - 1
         if expectedBits & ~activeBits or acquiredBits & ~activeBits:
             return self._reject("mask_out_of_range", "M expected/acquired contains inactive cell bits", envelope, rawLine)
@@ -237,37 +238,38 @@ class MixedMeasurementAsciiParser:
             expectedBits=expectedBits,
             acquiredBits=acquiredBits,
             startMonotonicNs=envelope.receivedMonotonicNs,
+            identity=identity,
         )
 
     def _parse_row(self, line: str, rawLine: bytes, envelope: TransportEnvelope) -> list[ParserErrorEvent]:
         assert self._pending is not None
         pending = self._pending
-        fields = _parse_key_values(line)
-        if "s" not in fields or "m" not in fields or ",D=" not in line:
+        if ",D=" not in line:
             return [self._reject_pending("mixed_row_schema", "MR row requires s,m,D", envelope)]
-        if fields["m"].strip().upper() not in MODE_FROM_WIRE:
-            return [self._reject_pending("bad_row_mode_wire", "MR m must be CAP, VOLT, or RES", envelope)]
-        for maskName in ("expected", "acquired", "valid", "fresh", "error"):
-            if re.fullmatch(r"[0-9A-Fa-f]{2}", fields.get(maskName, "")) is None:
-                return [
-                    self._reject_pending(
-                        "bad_row_mask_width",
-                        f"MR {maskName} must be exactly two hex characters",
-                        envelope,
-                    )
-                ]
+        prefix, data_part = line.split(",D=", maxsplit=1)
         try:
-            row = _decimal(fields, "s")
+            fields = strict_fields(prefix)
+            if "s" not in fields or "m" not in fields:
+                raise WireError("mixed_row_schema", "MR row requires s,m,D")
             rawMode = fields["m"].strip().upper()
+            if rawMode not in MODE_FROM_WIRE:
+                raise WireError("bad_row_mode_wire", "MR m must be CAP, VOLT, or RES")
+            for maskName in ("expected", "acquired", "valid", "fresh", "error"):
+                if re.fullmatch(r"[0-9A-Fa-f]{2}", fields.get(maskName, "")) is None:
+                    raise WireError("bad_row_mask_width", f"MR {maskName} must be exactly two hex characters")
+            row = field_int(fields, "s", 1, 8)
             mode = MODE_FROM_WIRE[rawMode]
             unit = fields["unit"].strip()
-            scale = _decimal(fields, "scale", allowNegative=True)
-            expectedBits = _hex(fields, "expected", width=2)
-            acquiredBits = _hex(fields, "acquired", width=2)
-            validBits = _hex(fields, "valid", width=2)
-            freshBits = _hex(fields, "fresh", width=2)
-            errorBits = _hex(fields, "error", width=2)
-            valueTokens = _mixed_value_tokens(line, fields)
+            scale = field_int(fields, "scale", -12, 12)
+            expectedBits = hex_mask(fields, "expected", 2)
+            acquiredBits = hex_mask(fields, "acquired", 2)
+            validBits = hex_mask(fields, "valid", 2)
+            freshBits = hex_mask(fields, "fresh", 2)
+            errorBits = hex_mask(fields, "error", 2)
+            valueTokens = data_part.split(",")
+        except WireError as exc:
+            reason = exc.reason if exc.reason != "bad_mask" else "bad_row_mask_width"
+            return [self._reject_pending(reason, exc.detail, envelope)]
         except (KeyError, ValueError) as exc:
             return [self._reject_pending("bad_mr", f"invalid MR fields: {exc}", envelope)]
 
@@ -276,8 +278,6 @@ class MixedMeasurementAsciiParser:
             return [self._reject_pending("duplicate_row", f"duplicate MR row {row}", envelope)]
         if not (1 <= row <= pending.rows):
             return [self._reject_pending("row_out_of_range", f"MR row {row} outside active rows", envelope)]
-        if mode not in MODE_WIRE:
-            return [self._reject_pending("bad_row_mode", f"unsupported MR mode {mode}", envelope)]
         if mode != pending.profile[row - 1]:
             self.stats.profileMismatches += 1
             return [self._reject_pending("profile_mismatch", f"MR row {row} mode {mode} != profile", envelope)]
@@ -305,6 +305,8 @@ class MixedMeasurementAsciiParser:
             return [self._reject_pending("row_mask_out_of_range", f"MR row {row} mask exceeds 8 cells", envelope)]
         if acquiredBits & ~expectedBits:
             return [self._reject_pending("acquired_outside_expected", f"MR row {row} acquired is outside expected", envelope)]
+        if validBits & ~acquiredBits:
+            return [self._reject_pending("valid_outside_acquired", f"MR row {row} valid is outside acquired", envelope)]
         if freshBits & ~acquiredBits:
             return [self._reject_pending("fresh_outside_acquired", f"MR row {row} fresh is outside acquired", envelope)]
 
@@ -320,9 +322,10 @@ class MixedMeasurementAsciiParser:
             if strippedToken.upper().startswith("X"):
                 return [self._reject_pending("bad_x", f"invalid firmware cell error token {strippedToken}", envelope)]
             try:
-                rawValues.append(float(int(strippedToken, 10)))
-            except ValueError as exc:
-                return [self._reject_pending("bad_row_value", f"invalid MR value: {exc}", envelope)]
+                parsed_num = cap_fixed(strippedToken) if mode == "CAP" else measurement_fixed(strippedToken)
+                rawValues.append(float(parsed_num))
+            except WireError as exc:
+                return [self._reject_pending("bad_row_value", f"invalid MR value: {exc.detail}", envelope)]
             errorCodes.append(0)
 
         rawFixedValues = np.asarray(rawValues, dtype=np.float64)
@@ -359,13 +362,13 @@ class MixedMeasurementAsciiParser:
                 unsupportedPga = [value for value in pgaValues.tolist() if value not in VALID_PGA_LITERALS]
                 if unsupportedPga:
                     return [self._reject_pending("bad_pga_gain", f"unsupported PGA literal 0x{unsupportedPga[0]:02X}", envelope)]
-                pgaBypassMask = pgaValues == 0
+                pgaBypassMask = (pgaValues == 0) & acquiredMask & validMask
             physicalValues = rawFixedValues * (10.0**scale)
 
         try:
             railValid = _optional_binary_bool(fields, "rail")
             railAgeFrames = _optional_nonnegative_decimal(fields, "age")
-        except ValueError as exc:
+        except (ValueError, WireError) as exc:
             return [self._reject_pending("bad_row_diagnostic", str(exc), envelope)]
         rowFrame = RowMeasurement(
             row=row,
@@ -403,34 +406,25 @@ class MixedMeasurementAsciiParser:
     ) -> list[MixedMeasurementFrame | ParserErrorEvent]:
         assert self._pending is not None
         pending = self._pending
-        fields = _parse_key_values(line)
-        if not all(key in fields for key in ("rgen", "rrid", "pgen", "prid")):
-            return [
-                self._reject_pending(
-                    "mixed_trailer_schema",
-                    "mixed K trailer requires rgen,rrid,pgen,prid",
-                    envelope,
-                )
-            ]
-        if re.fullmatch(r"[0-9A-Fa-f]{8}", fields.get("crc", "")) is None:
-            return [
-                self._reject_pending(
-                    "bad_crc_width",
-                    "canonical mixed K crc must be exactly eight hex characters",
-                    envelope,
-                )
-            ]
         try:
+            fields = strict_fields(line)
+            if not all(key in fields for key in ("rgen", "rrid", "pgen", "prid")):
+                raise WireError("mixed_trailer_schema", "mixed K trailer requires rgen,rrid,pgen,prid")
+            expectedCrc = hex_mask(fields, "crc", 8)
             identities = (
-                _decimal(fields, "seq"),
-                _decimal(fields, "rgen"),
-                _decimal(fields, "rrid"),
-                _decimal(fields, "pgen"),
-                _decimal(fields, "prid"),
+                field_int(fields, "seq", 0, U32_MAX),
+                field_int(fields, "rgen", 0, U32_MAX),
+                field_int(fields, "rrid", 0, U32_MAX),
+                field_int(fields, "pgen", 0, U32_MAX),
+                field_int(fields, "prid", 0, U32_MAX),
             )
-            expectedCrc = int(fields["crc"], 16)
-        except (KeyError, ValueError) as exc:
+            verify_trailer_identity(pending.identity, fields)
+        except WireError as exc:
+            reason = "bad_crc_width" if exc.reason == "bad_mask" else exc.reason
+            return [self._reject_pending(reason, exc.detail, envelope)]
+        except ValueError as exc:
             return [self._reject_pending("bad_k", f"invalid mixed K fields: {exc}", envelope)]
+
         expectedIdentities = (
             pending.seq,
             pending.rowsGeneration,
@@ -461,6 +455,7 @@ class MixedMeasurementAsciiParser:
             self.stats.crcFailures += 1
             return [self._reject_pending("crc", f"crc 0x{expectedCrc:08X} != computed 0x{actualCrc:08X}", envelope)]
 
+        boot_id = pending.identity.bootId if pending.identity is not None else envelope.bootId
         frame = MixedMeasurementFrame(
             seq=pending.seq,
             timestampUs=pending.timestampUs,
@@ -482,7 +477,9 @@ class MixedMeasurementAsciiParser:
             expectedMask=_mask_array_width(pending.expectedBits, pending.cells),
             acquiredMask=_mask_array_width(pending.acquiredBits, pending.cells),
             connectionGeneration=envelope.connectionGeneration,
-            bootId=envelope.bootId,
+            bootId=boot_id,
+            identity=pending.identity,
+            ownerToken=envelope.ownerToken,
         )
         if self.stats.lastSeq is not None and pending.seq > self.stats.lastSeq + 1:
             self.stats.sequenceGaps += pending.seq - self.stats.lastSeq - 1
@@ -507,6 +504,17 @@ class MixedMeasurementAsciiParser:
         self._pending = None
         return self._reject(reason, detail, envelope, b"")
 
+    def _reject_or_pending(
+        self,
+        reason: str,
+        detail: str,
+        envelope: TransportEnvelope,
+        rawLine: bytes = b"",
+    ) -> ParserErrorEvent:
+        if self._pending is not None:
+            return self._reject_pending(reason, detail, envelope)
+        return self._reject(reason, detail, envelope, rawLine)
+
     @staticmethod
     def _log_record(line: str, envelope: TransportEnvelope) -> LogRecord:
         tag = line.split(",", maxsplit=1)[0].strip() or "UNKNOWN"
@@ -518,13 +526,16 @@ class MixedMeasurementAsciiParser:
             tag=tag,
             severity="info",
             rawText=line,
-            parsedFields=_parse_key_values(line),
+            parsedFields=_parse_key_values_lenient(line),
             recognised=False,
             sessionGeneration=envelope.sessionGeneration,
+            connectionGeneration=envelope.connectionGeneration,
+            bootId=envelope.bootId,
+            ownerToken=envelope.ownerToken,
         )
 
 
-def _parse_key_values(line: str) -> dict[str, str]:
+def _parse_key_values_lenient(line: str) -> dict[str, str]:
     fields: dict[str, str] = {}
     for item in line.split(",")[1:]:
         if "=" not in item:
@@ -532,52 +543,6 @@ def _parse_key_values(line: str) -> dict[str, str]:
         key, value = item.split("=", maxsplit=1)
         fields[key.strip()] = value.strip()
     return fields
-
-
-def _decimal(fields: dict[str, str], name: str, *, allowNegative: bool = False) -> int:
-    value = int(fields[name], 10)
-    if not allowNegative and value < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return value
-
-
-def _string_alias(fields: dict[str, str], canonical: str, legacy: str) -> str:
-    if canonical in fields:
-        return fields[canonical]
-    return fields[legacy]
-
-
-def _decimal_alias(
-    fields: dict[str, str],
-    canonical: str,
-    legacy: str,
-    *,
-    allowNegative: bool = False,
-) -> int:
-    value = int(_string_alias(fields, canonical, legacy), 10)
-    if not allowNegative and value < 0:
-        raise ValueError(f"{canonical} must be non-negative")
-    return value
-
-
-def _mixed_value_tokens(line: str, fields: dict[str, str]) -> list[str]:
-    """Read canonical comma-separated ``D=`` or the saved replay alias.
-
-    Firmware places ``D`` last in each MR record, so the remainder of the
-    physical line is the eight-token row payload.  Older host-generated replay
-    fixtures used a pipe-separated ``values`` field and remain readable.
-    """
-
-    if ",D=" in line:
-        return line.split(",D=", maxsplit=1)[1].split(",")
-    return fields["values"].split("|")
-
-
-def _hex(fields: dict[str, str], name: str, *, width: int) -> int:
-    text = fields[name].strip()
-    if re.fullmatch(rf"[0-9A-Fa-f]{{{width}}}", text) is None:
-        raise ValueError(f"{name} must be exactly {width} hex characters")
-    return int(text, 16)
 
 
 def _optional_binary_bool(fields: dict[str, str], name: str) -> bool | None:
@@ -592,10 +557,7 @@ def _optional_binary_bool(fields: dict[str, str], name: str) -> bool | None:
 def _optional_nonnegative_decimal(fields: dict[str, str], name: str) -> int | None:
     if name not in fields:
         return None
-    value = int(fields[name], 10)
-    if value < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return value
+    return bounded_int(fields[name], 0, U32_MAX, name)
 
 
 def _mask_array(mask: int) -> np.ndarray:
@@ -611,10 +573,11 @@ def _mask_bits(mask: np.ndarray) -> int:
 
 
 def _safe_ascii(rawLine: bytes) -> str:
+    clipped = rawLine[:512]
     try:
-        return rawLine.decode("ascii", errors="strict").rstrip("\r\n")
+        return clipped.decode("ascii", errors="strict").rstrip("\r\n")
     except UnicodeDecodeError:
-        return rawLine.hex(" ")
+        return clipped.hex(" ")
 
 
 def _crc_line_bytes(rawLine: bytes) -> bytes:

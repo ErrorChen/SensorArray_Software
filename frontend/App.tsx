@@ -53,6 +53,13 @@ export function App(): JSX.Element {
   const pendingHistoryRef = useRef<HistoryPayload | null>(null);
   const presentationRafRef = useRef<number | null>(null);
   const lastPresentationAtRef = useRef(0);
+  const pendingNoticeBaselineRef = useRef<{
+    notice: string;
+    mode: string;
+    generation: number;
+    bootId: number | null;
+    session: string;
+  } | null>(null);
 
   useEffect(() => {
     void resolveBackendUrl()
@@ -97,6 +104,50 @@ export function App(): JSX.Element {
   useEffect(() => {
     snapshotRef.current = snapshot;
   }, [snapshot]);
+
+  useEffect(() => {
+    if (!notice || !notice.includes("requested; waiting for authoritative device response.")) {
+      pendingNoticeBaselineRef.current = null;
+      return;
+    }
+    const snap = snapshotRef.current;
+    pendingNoticeBaselineRef.current = {
+      notice,
+      mode: snap?.connection?.mode ?? "",
+      generation: snap?.connection?.generation ?? 0,
+      bootId: snap?.device?.bootId ?? null,
+      session: snap?.frame?.firmwareSession ?? ""
+    };
+    const timer = window.setTimeout(() => {
+      setNotice((current) => (current === notice ? null : current));
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    const baseline = pendingNoticeBaselineRef.current;
+    if (!baseline || !snapshot || notice !== baseline.notice) {
+      return;
+    }
+    const modeChanged = (snapshot.connection?.mode ?? "") !== baseline.mode;
+    const generationChanged = (snapshot.connection?.generation ?? 0) !== baseline.generation;
+    const bootOrSessionAdvanced =
+      snapshot.bootstrap?.state === "SYNCED" &&
+      ((snapshot.device?.bootId ?? null) !== baseline.bootId ||
+        (snapshot.frame?.firmwareSession ?? "") !== baseline.session);
+    if (modeChanged || generationChanged || bootOrSessionAdvanced) {
+      pendingNoticeBaselineRef.current = null;
+      setNotice(null);
+    }
+  }, [
+    notice,
+    snapshot,
+    snapshot?.bootstrap?.state,
+    snapshot?.connection?.generation,
+    snapshot?.connection?.mode,
+    snapshot?.device?.bootId,
+    snapshot?.frame?.firmwareSession
+  ]);
 
   useEffect(() => {
     runtimeDirectoryRef.current = runtimeDirectory;

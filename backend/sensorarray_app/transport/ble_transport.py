@@ -26,9 +26,11 @@ class BleTransport:
         *,
         ble_device=None,
         auto_reconnect: bool = True,
+        owner_token: str = "",
     ):
         self.outputQueue = output_queue
         self.sessionGeneration = int(session_generation)
+        self.ownerToken = str(owner_token)
         self.address = address
         self.deviceId = device_id or address
         self.bleDevice = ble_device
@@ -79,10 +81,15 @@ class BleTransport:
     def stop(self) -> None:
         self.userRequestedDisconnect = True
         self._stop_requested.set()
-        if self._loop is not None:
+        self.connectionAttemptGeneration += 1
+        loop = self._loop
+        if loop is not None:
             event = self._disconnect_event
             if event is not None:
-                self._loop.call_soon_threadsafe(event.set)
+                try:
+                    loop.call_soon_threadsafe(event.set)
+                except RuntimeError:
+                    pass
         if self._thread is not None:
             self._thread.join(timeout=8.0)
             if self._thread.is_alive() or not self._stopped.is_set():
@@ -93,15 +100,18 @@ class BleTransport:
         self.write((command.rstrip() + "\n").encode("ascii", errors="strict"))
 
     def write(self, data: bytes) -> int:
-        if self._loop is None or self._client is None:
+        loop = self._loop
+        client = self._client
+        if loop is None or client is None or self._stop_requested.is_set():
             raise TransportNotSent("BLE is not connected; command was not sent")
         payload = bytes(data)
-        future = asyncio.run_coroutine_threadsafe(self._write_gatt(payload), self._loop)
+        try:
+            future = asyncio.run_coroutine_threadsafe(self._write_gatt(payload), loop)
+        except RuntimeError as exc:
+            raise TransportNotSent("BLE event loop is closed; command was not sent") from exc
         try:
             return int(future.result(timeout=3.0))
         except FutureTimeoutError as exc:
-            # Do not cancel or retry: write_gatt_char may already have handed
-            # the bytes to the OS/Bluetooth stack.
             raise TransportWriteOutcomeUnknown("BLE write timed out; firmware outcome is unknown") from exc
         except TransportNotSent:
             raise
@@ -134,6 +144,9 @@ class BleTransport:
             if not first:
                 if not self.autoReconnect or self.userRequestedDisconnect:
                     break
+                # Bump attempt generation BEFORE entering RECONNECT_WAIT so stale
+                # notifications arriving during teardown/backoff cannot slip in.
+                self.connectionAttemptGeneration += 1
                 self.reconnectAttempt += 1
                 self.reconnectBackoff = backoffs[min(self.reconnectAttempt - 1, len(backoffs) - 1)]
                 self._put_state("RECONNECT_WAIT", f"retry in {self.reconnectBackoff:.1f}s")
@@ -180,6 +193,7 @@ class BleTransport:
         client = None
         disconnected = asyncio.Event()
         self._disconnect_event = disconnected
+        connected_at: float | None = None
         try:
             from bleak import BleakClient
 
@@ -191,25 +205,29 @@ class BleTransport:
                     return
                 loop = self._loop
                 if loop is not None:
-                    loop.call_soon_threadsafe(disconnected.set)
+                    try:
+                        loop.call_soon_threadsafe(disconnected.set)
+                    except RuntimeError:
+                        pass
 
             try:
                 client = BleakClient(target, disconnected_callback=disconnected_callback)
-            except TypeError:  # compatibility with small test doubles/older Bleak
+            except TypeError:
                 client = BleakClient(target)
                 if hasattr(client, "set_disconnected_callback"):
                     client.set_disconnected_callback(disconnected_callback)
             self._client = client
-            await client.connect()
+            await asyncio.wait_for(client.connect(), timeout=15.0)
             if attempt_generation != self.connectionAttemptGeneration or self._stop_requested.is_set():
                 return False
             self.connectionGeneration += 1
             self.reconnectBackoff = 0.0
             self._fragmenter.reset()
+            connected_at = time.monotonic()
             self._put_state("CONNECTED", self.address)
             services = getattr(client, "services", None)
             if services is None and hasattr(client, "get_services"):
-                services = await client.get_services()
+                services = await asyncio.wait_for(client.get_services(), timeout=10.0)
             notify_map = self._resolve_notify_characteristics(services)
             self._notify_map = notify_map
             self._resolve_ctrl_characteristic(services)
@@ -225,6 +243,12 @@ class BleTransport:
             self._put_state("STREAMING", self.address)
             while not self._stop_requested.is_set() and not disconnected.is_set():
                 self._drain_priority_backlog()
+                if connected_at is not None and time.monotonic() - connected_at >= 10.0:
+                    was_reconnecting = self.reconnectAttempt > 0
+                    self.reconnectAttempt = 0
+                    connected_at = None
+                    if was_reconnecting:
+                        self._put_state("STREAMING", self.address)
                 if not getattr(client, "is_connected", False):
                     disconnected.set()
                     break
@@ -240,14 +264,15 @@ class BleTransport:
             if client is not None:
                 for uuid in notify_map.values():
                     try:
-                        await client.stop_notify(uuid)
+                        await asyncio.wait_for(client.stop_notify(uuid), timeout=2.0)
                     except Exception:
                         pass
+                was_connected = bool(getattr(client, "is_connected", False))
                 try:
-                    if getattr(client, "is_connected", False):
-                        await client.disconnect()
+                    await asyncio.wait_for(client.disconnect(), timeout=4.0)
                 except Exception as exc:
-                    self._put_state("ERROR", f"disconnect: {exc}")
+                    if was_connected:
+                        self._put_state("ERROR", f"disconnect: {exc}")
             self._client = None
             self._notify_map = {}
             self._ctrl_rx_uuid = None
@@ -268,7 +293,13 @@ class BleTransport:
         now_ns = time.monotonic_ns()
         normalized_channel = normalize_ble_channel(channel)
         self._record_notify(normalized_channel, data)
-        for out_channel, payload in self._fragmenter.feed(normalized_channel, data, now_ns):
+        for out_channel, payload in self._fragmenter.feed(
+            normalized_channel,
+            data,
+            now_ns,
+            owner_token=self.ownerToken,
+            connection_generation=self.connectionGeneration,
+        ):
             envelope = TransportEnvelope(
                 source="ble",
                 channel=out_channel,
@@ -278,6 +309,7 @@ class BleTransport:
                 receivedWallTime=time.time(),
                 rawPayload=payload,
                 connectionGeneration=self.connectionGeneration,
+                ownerToken=self.ownerToken,
             )
             self._enqueue(envelope, _payload_priority(out_channel, payload))
         self._maybe_emit_diagnostics(now_ns)
@@ -309,6 +341,7 @@ class BleTransport:
                 "notificationCounts": dict(self._notify_counts),
                 "notificationBytes": dict(self._notify_bytes),
             },
+            ownerToken=self.ownerToken,
         )
         self._enqueue(event, "lifecycle")
 
@@ -318,12 +351,23 @@ class BleTransport:
             return len(self._priority_backlog)
 
     def _enqueue(self, item: TransportEnvelope | TransportStateEvent, priority: str) -> None:
+        is_priority = priority in {"control", "lifecycle", "fault"}
+        # Drain any queued priority items first so FIFO order is preserved.
+        if is_priority and self.priorityBacklog > 0:
+            self._drain_priority_backlog()
+        with self._priority_lock:
+            if is_priority and len(self._priority_backlog) > 0:
+                if len(self._priority_backlog) < self._priority_backlog.maxlen:
+                    self._priority_backlog.append(item)
+                    return
+                self.queueCounters[f"{priority}Drops"] += 1
+                return
         try:
             self.outputQueue.put_nowait(item)
             return
         except queue.Full:
             pass
-        if priority in {"control", "lifecycle", "fault"}:
+        if is_priority:
             with self._priority_lock:
                 if len(self._priority_backlog) < self._priority_backlog.maxlen:
                     self._priority_backlog.append(item)
@@ -438,6 +482,7 @@ class BleTransport:
             receivedWallTime=time.time(),
             rawPayload=(text + "\n").encode("ascii", errors="replace"),
             connectionGeneration=self.connectionGeneration,
+            ownerToken=self.ownerToken,
         )
         self._enqueue(envelope, "diagnostic")
 
@@ -467,7 +512,7 @@ def _payload_priority(channel: str, payload: bytes) -> str:
     if channel == "data":
         return "measurement"
     tag = payload.lstrip().split(b",", maxsplit=1)[0].decode("ascii", errors="ignore").upper()
-    if tag in {"BOOT", "READY", "RST", "MAPP", "MERR", "RMAPP", "RMERR", "RAPP", "FAPP", "FERR"}:
+    if tag in {"BOOT", "READY", "RST", "MAPP", "MERR", "RMAPP", "RMERR", "RAPP", "FAPP", "FERR", "CONFIG"}:
         return "lifecycle"
     if tag in {"MFAULT", "APP_FATAL", "TXDROP", "CTRLDROP", "BLECORRUPT"} or "FAULT" in tag:
         return "fault"

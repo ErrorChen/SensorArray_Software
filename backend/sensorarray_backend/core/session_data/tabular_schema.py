@@ -37,11 +37,13 @@ FRAME_METADATA_COLUMNS = [
     "rowsRequestId", "modeGeneration", "modeRequestId", "profileGeneration", "profileRequestId",
     "configuredRowProfile", "wireRowProfile", "railValid", "railFresh", "railAge", "avdd",
     "avss", "railSpan", "railSource", "railReason", "source",
+    "firmwareSession", "configRevision", "boundarySeq", "railBootId",
 ]
 
 WIDE_IDENTITY_COLUMNS = [
     "schemaVersion", "frameIndex", "sessionId", "bootId", "connectionGeneration",
     "deviceTimestampUs", "hostTimestampUtc", "hostMonotonicNs", "seq", "rows", "frameKind",
+    "firmwareSession", "configRevision", "boundarySeq",
 ]
 
 
@@ -114,11 +116,15 @@ def _rows_to_frames(rows: Iterable[dict[str, Any]]) -> list[SessionFrame]:
                 "profileRequestId": _optional_int(row.get("profileRequestId")),
                 "configuredRowProfile": _optional_profile(row.get("configuredRowProfile"), allow_none=False),
                 "wireRowProfile": _optional_string(row.get("wireRowProfile")),
+                "firmwareSession": str(row.get("firmwareSession") or ""),
+                "configRevision": _optional_int(row.get("configRevision")),
+                "boundarySeq": _optional_int(row.get("boundarySeq")),
                 "rail": {
                     "avddUv": _optional_int(row.get("avdd")), "avssUv": _optional_int(row.get("avss")),
                     "railSpanUv": _optional_int(row.get("railSpan")), "railValid": _bool_value(row.get("railValid")),
                     "railFresh": _bool_value(row.get("railFresh")), "railAge": _optional_int(row.get("railAge")),
                     "railSource": str(row.get("railSource") or ""), "railReason": str(row.get("railReason") or ""),
+                    "bootId": _optional_int(row.get("railBootId")),
                 },
             },
         )
@@ -178,6 +184,8 @@ def _rows_to_frames(rows: Iterable[dict[str, Any]]) -> list[SessionFrame]:
                 configuredRowProfile=group["configuredRowProfile"], wireRowProfile=group["wireRowProfile"],
                 rowModes=tuple(group["rowModes"]), rowUnits=tuple(group["rowUnits"]),
                 rowScales=tuple(group["rowScales"]), rail=group["rail"],
+                firmwareSession=group["firmwareSession"], configRevision=group["configRevision"],
+                boundarySeq=group["boundarySeq"],
             )
         )
     if not frames:
@@ -257,6 +265,10 @@ def _iter_frame_rows(frames: list[SessionFrame]) -> list[dict[str, Any]]:
                         "railSource": str(rail.get("railSource") or ""),
                         "railReason": str(rail.get("railReason") or ""),
                         "source": frame.source,
+                        "firmwareSession": frame.firmwareSession,
+                        "configRevision": _blank_optional(frame.configRevision),
+                        "boundarySeq": _blank_optional(frame.boundarySeq),
+                        "railBootId": _blank_optional(rail.get("bootId")),
                         "measurementMode": frame.mode,
                         "timeSeconds": frame.timeSeconds,
                         "rows": frame.rows,
@@ -304,6 +316,10 @@ def _frame_metadata_row(frame_index: int, frame: SessionFrame) -> dict[str, Any]
         "railSource": str(rail.get("railSource") or ""),
         "railReason": str(rail.get("railReason") or ""),
         "source": frame.source,
+        "firmwareSession": frame.firmwareSession,
+        "configRevision": _blank_optional(frame.configRevision),
+        "boundarySeq": _blank_optional(frame.boundarySeq),
+        "railBootId": _blank_optional(rail.get("bootId")),
     }
 
 
@@ -340,6 +356,9 @@ def _wide_csv(frames: list[SessionFrame], mode: str, *, value_kind: str = "groun
             frame.seq,
             frame.rows,
             frame.mode,
+            frame.firmwareSession,
+            _blank_optional(frame.configRevision),
+            _blank_optional(frame.boundarySeq),
         ]
         for index, value in enumerate(values):
             row_index = index // 8

@@ -2,22 +2,32 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any
 
 import numpy as np
 
 from sensorarray_app.domain.capacitance import fixed_to_pf, valid_mask_from_fixed
+from sensorarray_app.domain.config_identity import FrameIdentity
 from sensorarray_app.domain.models import CapacitanceFrame, LogRecord, ParserErrorEvent, TransportEnvelope
 from sensorarray_app.protocol.crc import crc32_reflected
+from sensorarray_app.protocol.wire_validation import (
+    U32_MAX,
+    U64_MAX,
+    WireError,
+    cap_fixed,
+    field_int,
+    hex_mask,
+    optional_hex2,
+    parse_bad_tuple,
+    parse_header_identity,
+    strict_fields,
+    verify_trailer_identity,
+)
 
 HEADER_RE = re.compile(r"^C,")
-# Firmware diagnostic records can themselves use a D<number> tag (notably
-# ``D4,d=secondary,...``).  A measurement chunk begins with a raw value/Xhh,
-# never a key=value field, so keep diagnostics out of the CRC frame parser
-# without weakening malformed-token rejection for real D lines.
 DATA_RE = re.compile(r"^D(\d+),(?![A-Za-z][A-Za-z0-9_]*=)")
 TRAILER_RE = re.compile(r"^K,")
 MAX_D_VALUES = 16
+MAX_LINE_BYTES = 4096
 PENDING_TIMEOUT_NS = 2_000_000_000
 
 
@@ -60,6 +70,7 @@ class _PendingFrame:
     badInvalidCount: int
     expectedDataLines: int
     startMonotonicNs: int
+    identity: FrameIdentity | None = None
     dataLines: dict[int, bytes] = field(default_factory=dict)
     valuesByLine: dict[int, list[int]] = field(default_factory=dict)
 
@@ -73,8 +84,9 @@ class _PendingFrame:
 class CapAsciiParser:
     name = "Firmware8045CapAsciiProtocol"
 
-    def __init__(self, circuit_offset_pf: float = 33.0):
+    def __init__(self, circuit_offset_pf: float = 33.0, *, require_identity: bool = False):
         self.circuit_offset_pf = float(circuit_offset_pf)
+        self.require_identity = bool(require_identity)
         self._line_buffer = bytearray()
         self._pending: _PendingFrame | None = None
         self.stats = CapAsciiStats()
@@ -86,12 +98,18 @@ class CapAsciiParser:
     def feed(self, envelope: TransportEnvelope) -> list[CapacitanceFrame | LogRecord | ParserErrorEvent]:
         events: list[CapacitanceFrame | LogRecord | ParserErrorEvent] = []
         self._line_buffer.extend(envelope.rawPayload)
+        if len(self._line_buffer) > MAX_LINE_BYTES * 8 and b"\n" not in self._line_buffer:
+            self._line_buffer.clear()
+            return [self._reject_or_pending("line_too_long", "unterminated CAP line exceeded buffer limit", envelope, b"")]
         while True:
             newline = self._line_buffer.find(b"\n")
             if newline < 0:
                 break
             raw_line = bytes(self._line_buffer[: newline + 1])
             del self._line_buffer[: newline + 1]
+            if len(raw_line) > MAX_LINE_BYTES:
+                events.append(self._reject_or_pending("line_too_long", "CAP line exceeded 4096 bytes", envelope, raw_line[:256]))
+                continue
             events.extend(self.feed_line(raw_line, envelope))
         events.extend(self.check_timeout(envelope.receivedMonotonicNs, envelope))
         return events
@@ -101,7 +119,7 @@ class CapAsciiParser:
             line = raw_line.rstrip(b"\r\n").decode("ascii", errors="strict")
         except UnicodeDecodeError:
             self.stats.strictAsciiFailures += 1
-            return [self._reject("strict_ascii", "non-ASCII byte in C/D/K stream", envelope, raw_line)]
+            return [self._reject_or_pending("strict_ascii", "non-ASCII byte in C/D/K stream", envelope, raw_line)]
 
         if HEADER_RE.match(line):
             events: list[CapacitanceFrame | LogRecord | ParserErrorEvent] = []
@@ -148,8 +166,6 @@ class CapAsciiParser:
         return [self._reject_pending("pending_timeout", "C/D/K pending frame timed out", dummy)]
 
     def abort_pending(self, reason: str, detail: str, envelope: TransportEnvelope) -> list[ParserErrorEvent]:
-        """Abort only an in-progress CAP frame when another frame header wins."""
-
         if self._pending is None:
             return []
         return [self._reject_pending(reason, detail, envelope)]
@@ -159,42 +175,49 @@ class CapAsciiParser:
         self._pending = None
 
     def _parse_header(self, line: str, raw_line: bytes, envelope: TransportEnvelope) -> _PendingFrame | ParserErrorEvent:
-        fields = _parse_key_values(line)
         try:
-            rows = int(fields["rows"], 0)
-            cells = int(fields["cells"], 0)
-            n = int(fields["n"], 0)
-            seq = int(fields["seq"], 0)
-            timestamp_us = int(fields["ts"], 0)
-            gen = int(fields["gen"], 0)
-            rid = int(fields["rid"], 0)
-            if re.fullmatch(r"[0-9A-Fa-f]{16}", fields["expected"]) is None:
-                raise ValueError("expected must be exactly 16 hex characters")
-            if re.fullmatch(r"[0-9A-Fa-f]{16}", fields["acquired"]) is None:
-                raise ValueError("acquired must be exactly 16 hex characters")
-            expected_mask = int(fields["expected"], 16)
-            acquired_mask = int(fields["acquired"], 16)
-        except (KeyError, ValueError) as exc:
+            fields = strict_fields(line)
+            rows = field_int(fields, "rows", 1, 8)
+            cells = field_int(fields, "cells", 1, 64)
+            n = field_int(fields, "n", 1, 64)
+            seq = field_int(fields, "seq", 0, U32_MAX)
+            timestamp_us = field_int(fields, "ts", 0, U64_MAX)
+            gen = field_int(fields, "gen", 0, U32_MAX)
+            rid = field_int(fields, "rid", 0, U32_MAX)
+            expected_mask = hex_mask(fields, "expected", 16)
+            acquired_mask = hex_mask(fields, "acquired", 16)
+            if fields.get("fmt") != "pf6":
+                raise WireError("header_format_mismatch", "CAP fmt must be pf6")
+            row_fresh = optional_hex2(fields, "rf")
+            primary_fresh = optional_hex2(fields, "pf")
+            secondary_fresh = optional_hex2(fields, "sf")
+            bad = parse_bad_tuple(fields.get("bad", "")) if "bad" in fields else (0, 0, 0)
+            if "bad" not in fields:
+                raise WireError("missing_field", "missing field bad")
+            identity = parse_header_identity(
+                fields,
+                kind="C",
+                legacy_generation=gen,
+                legacy_request_id=rid,
+            )
+            if self.require_identity and identity is None:
+                raise WireError("identity_required", "v2 protocol requires C header identity extension")
+        except WireError as exc:
+            reason = "bad_header" if exc.reason in {"missing_field", "bad_integer", "integer_range", "bad_mask", "bad_token", "duplicate_field"} else exc.reason
+            return self._reject(reason, exc.detail, envelope, raw_line)
+        except ValueError as exc:
             return self._reject("bad_header", f"invalid C header fields: {exc}", envelope, raw_line)
-        if not (1 <= rows <= 8):
-            return self._reject("bad_rows", f"rows out of range: {rows}", envelope, raw_line)
+
         if cells != rows * 8:
             return self._reject("bad_cells", f"cells {cells} != rows*8 {rows * 8}", envelope, raw_line)
         if n != cells:
             return self._reject("bad_n", f"n {n} != cells {cells}", envelope, raw_line)
-        if min(seq, timestamp_us, gen, rid) < 0:
-            return self._reject("negative_identity", "CAP identities and timestamp must be non-negative", envelope, raw_line)
-        if fields.get("fmt") != "pf6":
-            return self._reject("header_format_mismatch", "CAP fmt must be pf6", envelope, raw_line)
         active_bits = (1 << cells) - 1 if cells < 64 else (1 << 64) - 1
         if expected_mask & ~active_bits or acquired_mask & ~active_bits:
             return self._reject("mask_out_of_range", "CAP expected/acquired contains inactive cell bits", envelope, raw_line)
         if acquired_mask & ~expected_mask:
             return self._reject("acquired_outside_expected", "CAP acquired must be a subset of expected", envelope, raw_line)
         row_bits = (1 << rows) - 1
-        row_fresh = _parse_hex(fields.get("rf"))
-        primary_fresh = _parse_hex(fields.get("pf"))
-        secondary_fresh = _parse_hex(fields.get("sf"))
         if any(mask & ~row_bits for mask in (row_fresh, primary_fresh, secondary_fresh)):
             return self._reject("fresh_mask_out_of_range", "CAP FDC freshness contains inactive row bits", envelope, raw_line)
         derived_fresh = 0
@@ -208,7 +231,6 @@ class CapAsciiParser:
                 derived_fresh |= 0xF0 << (row_index * 8)
         if derived_fresh & ~acquired_mask:
             return self._reject("fresh_outside_acquired", "CAP fresh cells must be acquired", envelope, raw_line)
-        bad = _parse_bad_tuple(fields.get("bad", "0/0/0"))
         return _PendingFrame(
             headerLine=line,
             headerBytes=raw_line,
@@ -229,14 +251,18 @@ class CapAsciiParser:
             badInvalidCount=bad[2],
             expectedDataLines=(cells + MAX_D_VALUES - 1) // MAX_D_VALUES,
             startMonotonicNs=envelope.receivedMonotonicNs,
+            identity=identity,
         )
 
     def _parse_data(self, line: str, raw_line: bytes, envelope: TransportEnvelope) -> list[ParserErrorEvent]:
         assert self._pending is not None
         match = DATA_RE.match(line)
         if match is None:
-            return [self._reject("bad_d", "invalid D prefix", envelope, raw_line)]
-        index = int(match.group(1))
+            return [self._reject_pending("bad_d", "invalid D prefix", envelope, raw_line)]
+        try:
+            index = int(match.group(1))
+        except ValueError:
+            return [self._reject_pending("bad_d", "invalid D index", envelope, raw_line)]
         expected_index = len(self._pending.dataLines)
         if index in self._pending.dataLines:
             self.stats.duplicateD += 1
@@ -250,9 +276,9 @@ class CapAsciiParser:
 
         fields = line.split(",")[1:]
         try:
-            values = [int(item.strip(), 0) for item in fields if item.strip() != ""]
-        except ValueError as exc:
-            return [self._reject_pending("bad_d_value", f"invalid D value: {exc}", envelope, raw_line)]
+            values = [cap_fixed(item) for item in fields if item.strip() != ""]
+        except WireError as exc:
+            return [self._reject_pending("bad_d_value", f"invalid D value: {exc.detail}", envelope, raw_line)]
         is_last = index == self._pending.expectedDataLines - 1
         if len(values) > MAX_D_VALUES:
             self.stats.extraData += 1
@@ -272,16 +298,18 @@ class CapAsciiParser:
     ) -> list[CapacitanceFrame | ParserErrorEvent]:
         assert self._pending is not None
         pending = self._pending
-        fields = _parse_key_values(line)
         try:
-            seq = int(fields["seq"], 0)
-            gen = int(fields["gen"], 0)
-            rid = int(fields["rid"], 0)
-            expected_crc = int(fields["crc"], 16)
-        except (KeyError, ValueError) as exc:
+            fields = strict_fields(line)
+            seq = field_int(fields, "seq", 0, U32_MAX)
+            gen = field_int(fields, "gen", 0, U32_MAX)
+            rid = field_int(fields, "rid", 0, U32_MAX)
+            expected_crc = hex_mask(fields, "crc", 8)
+            verify_trailer_identity(pending.identity, fields)
+        except WireError as exc:
+            reason = "bad_crc_width" if exc.reason == "bad_mask" else exc.reason
+            return [self._reject_pending(reason, exc.detail, envelope, raw_line)]
+        except ValueError as exc:
             return [self._reject_pending("bad_k", f"invalid K fields: {exc}", envelope, raw_line)]
-        if re.fullmatch(r"[0-9A-Fa-f]{8}", fields.get("crc", "")) is None:
-            return [self._reject_pending("bad_crc_width", "CAP K crc must be exactly eight hex characters", envelope, raw_line)]
 
         if seq != pending.seq or gen != pending.generation or rid != pending.requestId:
             self.stats.headerMismatch += 1
@@ -308,6 +336,7 @@ class CapAsciiParser:
         valid = valid_mask_from_fixed(raw_fixed)
         if int((~np.asarray(valid, dtype=bool)).sum()) != pending.badInvalidCount:
             return [self._reject_pending("bad_count_mismatch", "CAP bad invalid count disagrees with sentinel tokens", envelope)]
+        boot_id = pending.identity.bootId if pending.identity is not None else envelope.bootId
         frame = CapacitanceFrame(
             seq=pending.seq,
             timestampUs=pending.timestampUs,
@@ -336,7 +365,9 @@ class CapAsciiParser:
             acquiredMask=_mask_array(pending.acquiredMask, pending.cells),
             acquisitionMasksKnown=True,
             connectionGeneration=envelope.connectionGeneration,
-            bootId=envelope.bootId,
+            bootId=boot_id,
+            identity=pending.identity,
+            ownerToken=envelope.ownerToken,
         )
         if self.stats.lastSeq is not None and pending.seq > self.stats.lastSeq + 1:
             self.stats.sequenceGaps += pending.seq - self.stats.lastSeq - 1
@@ -367,9 +398,20 @@ class CapAsciiParser:
         self._pending = None
         return self._reject(reason, detail, envelope, raw_line)
 
+    def _reject_or_pending(
+        self,
+        reason: str,
+        detail: str,
+        envelope: TransportEnvelope,
+        raw_line: bytes = b"",
+    ) -> ParserErrorEvent:
+        if self._pending is not None:
+            return self._reject_pending(reason, detail, envelope, raw_line)
+        return self._reject(reason, detail, envelope, raw_line)
+
     def _log_record(self, line: str, envelope: TransportEnvelope) -> LogRecord:
         tag = line.split(",", maxsplit=1)[0].strip() or "UNKNOWN"
-        fields = _parse_key_values(line)
+        fields = _parse_key_values_lenient(line)
         severity = "error" if tag.startswith(("ERR", "ERROR")) else "warning" if tag.startswith(("WARN", "W")) else "info"
         return LogRecord(
             timestamp=envelope.receivedWallTime,
@@ -382,45 +424,20 @@ class CapAsciiParser:
             parsedFields=fields,
             recognised=False,
             sessionGeneration=envelope.sessionGeneration,
+            connectionGeneration=envelope.connectionGeneration,
+            bootId=envelope.bootId,
+            ownerToken=envelope.ownerToken,
         )
 
 
-def _parse_key_values(line: str) -> dict[str, str]:
+def _parse_key_values_lenient(line: str) -> dict[str, str]:
     fields: dict[str, str] = {}
-    parts = [part.strip() for part in line.split(",")]
-    for item in parts[1:]:
-        if not item:
-            continue
-        if "=" in item:
-            key, value = item.split("=", maxsplit=1)
+    for item in line.split(",")[1:]:
+        text = item.strip()
+        if "=" in text:
+            key, value = text.split("=", maxsplit=1)
             fields[key.strip()] = value.strip()
     return fields
-
-
-def _parse_bad_tuple(value: str) -> tuple[int, int, int]:
-    parts = str(value).split("/")
-    out = []
-    for item in parts[:3]:
-        try:
-            out.append(int(item, 0))
-        except ValueError:
-            out.append(0)
-    while len(out) < 3:
-        out.append(0)
-    return out[0], out[1], out[2]
-
-
-def _parse_hex(value: Any) -> int:
-    if value is None:
-        return 0
-    text = str(value).strip()
-    try:
-        return int(text, 16)
-    except ValueError:
-        try:
-            return int(text, 0)
-        except ValueError:
-            return 0
 
 
 def _mask_array(mask: int, cells: int) -> np.ndarray:
@@ -428,10 +445,11 @@ def _mask_array(mask: int, cells: int) -> np.ndarray:
 
 
 def _safe_ascii(raw_line: bytes) -> str:
+    clipped = raw_line[:512]
     try:
-        return raw_line.decode("ascii", errors="strict").rstrip("\r\n")
+        return clipped.decode("ascii", errors="strict").rstrip("\r\n")
     except UnicodeDecodeError:
-        return raw_line.hex(" ")
+        return clipped.hex(" ")
 
 
 def _crc_line_bytes(raw_line: bytes) -> bytes:

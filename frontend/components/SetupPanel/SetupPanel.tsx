@@ -17,7 +17,8 @@ type Props = {
 };
 
 const connectedStates = new Set(["connected", "streaming"]);
-const busyStates = new Set(["connecting", "disconnecting", "reconnecting"]);
+const disconnectableStates = new Set(["connected", "streaming", "connecting", "reconnecting"]);
+const busyStates = new Set(["disconnecting"]);
 export const supportedRowOptions = Array.from({ length: 8 }, (_, index) => index + 1);
 
 export function SetupPanel({ client, snapshot, setupProfile, onSetupProfileChange, onError }: Props): JSX.Element {
@@ -46,6 +47,7 @@ export function SetupPanel({ client, snapshot, setupProfile, onSetupProfileChang
   const connectionMode = connection?.mode;
   const connectionState = connection?.state ?? "disconnected";
   const currentModeConnected = connectionMode === transportMode && connectedStates.has(connectionState);
+  const currentModeDisconnectable = connectionMode === transportMode && disconnectableStates.has(connectionState);
   const currentModeBusy = connectionMode === transportMode && busyStates.has(connectionState);
   const bleScanDisabled = isBleScanDisabled(connectionMode, connectionState);
   const capacitanceMode = isCapacitanceMode(snapshot);
@@ -76,10 +78,11 @@ export function SetupPanel({ client, snapshot, setupProfile, onSetupProfileChang
   }, [client]);
 
   useEffect(() => {
-    if (!rowsPending && typeof snapshot?.frame.rows === "number") {
-      setRows(snapshot.frame.rows);
+    const authorityRows = snapshot?.configAuthority?.rows ?? snapshot?.frame.rows;
+    if (!rowsPending && typeof authorityRows === "number" && authorityRows >= 1 && authorityRows <= 8) {
+      setRows(authorityRows);
     }
-  }, [rowsPending, setRows, snapshot?.frame.rows]);
+  }, [rowsPending, setRows, snapshot?.configAuthority?.rows, snapshot?.frame.rows]);
 
   const visibleBleDevices = useMemo(
     () => bleDevices.filter((device) => showAdvancedBle || !device.advanced),
@@ -122,10 +125,28 @@ export function SetupPanel({ client, snapshot, setupProfile, onSetupProfileChang
       setSerialScanError(response.error || "Serial port scan failed");
       return;
     }
-    setSerialScanStatus(response.ports.length ? `Found ${response.ports.length} serial port${response.ports.length === 1 ? "" : "s"}` : "No serial ports found; enter a port manually.");
+    const supportedPorts = response.ports.filter((port) => port.supported !== false);
     const currentPort = selectedPort || setupProfile.transport.serial.port || "";
-    if (!currentPort && response.ports.length === 1) {
-      const port = response.ports[0].device;
+    const matchedCurrent = response.ports.find((port) => port.device === currentPort);
+    if (matchedCurrent && matchedCurrent.supported === false) {
+      setSerialScanStatus("");
+      setSerialScanError(
+        `${matchedCurrent.device} is ${matchedCurrent.usbRole || "debug/unsupported"}; select the formal DATA CTRL port.`
+      );
+      return;
+    }
+    if (currentPort && !matchedCurrent) {
+      setSerialScanStatus("");
+      setSerialScanError(`Saved port ${currentPort} is currently absent.`);
+      return;
+    }
+    setSerialScanStatus(
+      response.ports.length
+        ? `Found ${response.ports.length} serial port${response.ports.length === 1 ? "" : "s"} (${supportedPorts.length} control)`
+        : "No serial ports found; enter a port manually."
+    );
+    if (!currentPort && supportedPorts.length === 1) {
+      const port = supportedPorts[0].device;
       setSelectedPort(port);
       updateTransportProfile({ serial: { ...setupProfile.transport.serial, port } });
     }
@@ -182,12 +203,16 @@ export function SetupPanel({ client, snapshot, setupProfile, onSetupProfileChang
     if (!client) {
       return;
     }
-    if (currentModeConnected) {
+    if (currentModeDisconnectable) {
       await run("Disconnecting...", () => client.disconnect());
       return;
     }
     if (transportMode === "serial") {
-      await run("Connecting...", () => client.connectSerial(selectedPort, baud, setupProfile.lifecycle.autoReconnect));
+      if (!Number.isFinite(baud) || baud <= 0) {
+        onError("Serial baud must be a positive integer");
+        return;
+      }
+      await run("Connecting...", () => client.connectSerial(selectedPort, Math.trunc(baud), setupProfile.lifecycle.autoReconnect));
     } else if (transportMode === "ble") {
       await run("Connecting...", () => client.connectBle(selectedBle, selectedBle, setupProfile.lifecycle.autoReconnect));
     } else if (transportMode === "wifi") {
@@ -223,11 +248,11 @@ export function SetupPanel({ client, snapshot, setupProfile, onSetupProfileChang
     if (!client || busyAction !== null || currentModeBusy) {
       return true;
     }
-    if (currentModeConnected) {
+    if (currentModeDisconnectable) {
       return false;
     }
     if (transportMode === "serial") {
-      return !selectedPort;
+      return !selectedPort || !Number.isFinite(baud) || baud <= 0;
     }
     if (transportMode === "ble") {
       return !selectedBle || bleScanDisabled;
@@ -406,7 +431,8 @@ export function SetupPanel({ client, snapshot, setupProfile, onSetupProfileChang
       ) : null}
 
       <button className="primary modePrimary" disabled={primaryDisabled()} onClick={() => void primaryAction()}>
-        <Zap size={16} /> {busyAction ?? (currentModeConnected ? "Disconnect" : "Connect")}
+        <Zap size={16} />{" "}
+        {busyAction ?? (currentModeConnected ? "Disconnect" : currentModeDisconnectable ? "Cancel reconnect" : "Connect")}
       </button>
 
       <MeasurementModeControl

@@ -31,7 +31,9 @@ export function TrendGrid({ client, snapshot, history, onHistory, onError }: Pro
   const [latestN, setLatestN] = useState(history?.latestN ?? 600);
   const [pending, setPending] = useState(false);
   const appliedMode = modeForRow(snapshot, snapshot?.selection.rowIndex ?? 0);
-  const visibleHistory = historyForMode(history, appliedMode);
+  const voltageReference = snapshot?.display.voltageReference;
+  const connectionGeneration = snapshot?.connection?.connectionGeneration;
+  const visibleHistory = historyForMode(history, appliedMode, voltageReference, connectionGeneration);
   const series = visibleHistory?.series ?? [];
   const padded = [0, 1, 2, 3].map((index) => series[index] ?? { cell: "-", points: [] });
   const hasData = series.some((item) => item.points.some((point) => point.value !== null));
@@ -79,14 +81,17 @@ export function TrendGrid({ client, snapshot, history, onHistory, onError }: Pro
         </label>
       </div>
       <div className="trendGrid">
-        {padded.map((item, index) => (
-          <TrendChart
-            key={`${appliedMode}-${item.cell}-${index}`}
-            series={item}
-            unit={visibleHistory?.unit ?? unitForMode(appliedMode)}
-            quantity={visibleHistory?.quantity ?? quantityForMode(appliedMode)}
-          />
-        ))}
+        {padded.map((item, index) => {
+          const chartUnit = visibleHistory?.unit ?? unitForMode(appliedMode);
+          return (
+            <TrendChart
+              key={`${appliedMode}-${chartUnit}-${item.cell}-${index}`}
+              series={item}
+              unit={chartUnit}
+              quantity={visibleHistory?.quantity ?? quantityForMode(appliedMode)}
+            />
+          );
+        })}
       </div>
       {hasData ? null : <div className="trendEmpty">No data yet</div>}
     </section>
@@ -222,12 +227,30 @@ function formatTooltip(params: unknown, unit: string, quantity: MeasurementQuant
   ].join("<br/>");
 }
 
-export function historyForMode(history: HistoryPayload | null, mode: MeasurementMode): HistoryPayload | null {
+export function historyForMode(
+  history: HistoryPayload | null,
+  mode: MeasurementMode,
+  voltageReference?: "ground" | "vss_relative" | "rail_normalized",
+  connectionGeneration?: number
+): HistoryPayload | null {
   if (!history) {
     return null;
   }
   const historyMode = history.mode ?? modeFromQuantity(history.quantity);
-  return historyMode === mode ? history : null;
+  if (historyMode !== mode) {
+    return null;
+  }
+  if (mode === "VOLT" && voltageReference && history.voltageReference && history.voltageReference !== voltageReference) {
+    return null;
+  }
+  if (
+    typeof connectionGeneration === "number" &&
+    typeof history.connectionGeneration === "number" &&
+    history.connectionGeneration !== connectionGeneration
+  ) {
+    return null;
+  }
+  return history;
 }
 
 function modeFromQuantity(quantity: MeasurementQuantity | undefined): MeasurementMode {

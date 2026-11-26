@@ -10,7 +10,7 @@
 
 ### 1. Overview
 
-**SensorArray Desktop Host** (`v2.0.0`) is a cross-layer desktop instrumentation host built with **Electron**, **React + TypeScript + ECharts**, and a local **Python FastAPI** sidecar for the **SensorArray 8×8 multi-modal measurement matrix**.
+**SensorArray Desktop Host** (`v2.1.0`, targeting firmware contract `5cc4d7d` protocol v2) is a cross-layer desktop instrumentation host built with **Electron**, **React + TypeScript + ECharts**, and a local **Python FastAPI** sidecar for the **SensorArray 8×8 multi-modal measurement matrix**.
 
 It supports homogeneous and per-row heterogeneous acquisition across three physical quantities:
 - **Capacitance (`CAP`)** — `pF` (with 33 pF hardware circuit offset compensation, user per-cell offsets, 2 s median baseline capture, and `ΔC/C0 %` relative mode)
@@ -21,7 +21,7 @@ Two independent, strictly correlated command transactions configure measurement 
 - **`MODE=CAP|VOLT|RES`** — Quick action that atomically switches all 8 rows at a verified firmware frame boundary (`MACK` → `MAPP` / `MERR`).
 - **`ROWMODES=<8 chars>`** — Atomic 8-row profile configuration using `C`, `V`, and `R` (e.g., `ROWMODES=RVVCCVVR` sets `S1/S8=RES`, `S2/S3/S6/S7=VOLT`, `S4/S5=CAP` via `RMACK` → `RMAPP` / `RMERR`).
 
-All four transports — **USB Serial**, **Bluetooth LE (`00FF` / `FF10..FF30`)**, **Wi-Fi UDP (`3333..3335`)**, and **Offline Replay** — feed the exact same content-routed Python protocol layer, typed domain stores, authoritative colour-scaling snapshot, and React UI.
+All four transports — **USB Serial (including ESP32-S3 OTG dual-CDC `303A:4042` role classification)**, **Bluetooth LE (`00FF` / `FF10..FF30`)**, **Wi-Fi UDP (`3333..3335`)**, and **Offline Replay** — feed the exact same content-routed Python protocol v2 parser layer (`PROTO v2`, atomic `CONFIG`/`CONFIG?` identity authority, `B20` preview isolation, `ADSFAULT*`, `K` trailer identity verification), `ConfigArbiter`, compact domain stores, shared derived-voltage transform, and React UI.
 
 ---
 
@@ -224,7 +224,7 @@ Output artifacts (`win-unpacked/SensorArray.exe` and the NSIS installer) are gen
 
 ### 1. 项目简介
 
-**SensorArray 桌面端上位机（SensorArray Desktop Host `v2.0.0`）** 是面向 **8×8 多模态传感器阵列** 的跨层桌面测控与科学采集软件，采用 **Electron 桌面容器 + React/TypeScript/ECharts 前端 + Python FastAPI 本地后端 Sidecar** 架构构建。
+**SensorArray 桌面端上位机（SensorArray Desktop Host `v2.1.0`，适配固件 `5cc4d7d` 协议 v2）** 是面向 **8×8 多模态传感器阵列** 的跨层桌面测控与科学采集软件，采用 **Electron 桌面容器 + React/TypeScript/ECharts 前端 + Python FastAPI 本地后端 Sidecar** 架构构建。
 
 系统原生支持三种物理量的全阵列同构采集及按行异构混合采集：
 - **电容（`CAP`）**：单位 `pF`，内置 33 pF 硬件电路偏置补偿、单点用户校准偏移、2 秒中位数基线采集以及 `ΔC/C0 (%)` 相对变化率视图。
@@ -235,7 +235,7 @@ Output artifacts (`win-unpacked/SensorArray.exe` and the NSIS installer) are gen
 - **`MODE=CAP|VOLT|RES`**：兼容旧版的一键全行切换动作（严格遵循 `MACK` 接收 → `MAPP` 帧边界生效 / `MERR` 拒绝）。
 - **`ROWMODES=<8字符>`**：8 行配置原子下发（`C`/`V`/`R`，例如 `ROWMODES=RVVCCVVR` 将 `S1/S8` 设为电阻、`S2/S3/S6/S7` 设为电压、`S4/S5` 设为电容，严格遵循 `RMACK` → `RMAPP` / `RMERR`）。
 
-**USB 串口（Serial）**、**低功耗蓝牙（BLE `00FF` / `FF10..FF30`）**、**Wi-Fi UDP（`3333..3335`）** 与 **离线回放（Replay）** 四种传输方式共享同一套内容路由解析器、强类型存储、后端权威色标计算与前端视图。
+**USB 串口（含 ESP32-S3 OTG 双 CDC `303A:4042` 数据/调试口识别）**、**低功耗蓝牙（BLE `00FF` / `FF10..FF30`）**、**Wi-Fi UDP（`3333..3335`）** 与 **离线回放（Replay）** 四种传输方式共享同一套内容路由解析器（支持 `PROTO v2`、`CONFIG`/`CONFIG?` 原子权威状态、`B20` 预览隔离、`ADSFAULT*` 故障解析与 `K` 帧尾独立身份校验）、`ConfigArbiter` 仲裁器、紧凑型强类型存储、统一派生电压变换与前端视图。
 
 ---
 

@@ -19,9 +19,9 @@ Unavailable hardware or missing firmware capability is reported as
 
 ## Firmware precondition
 
-The authoritative firmware revision is
-`8045e9e9ec9599533c52c15dfcb6002f79fd15f1`. Validate its production C
-formatter, not stale copied examples. Canonical mixed wire uses
+The authoritative target firmware revision is
+`5cc4d7d1bae50278a1605861e4fbd178c56c3f83` (protocol v2; superseding the v1 `8045e9e9ec9599533c52c15dfcb6002f79fd15f1` baseline). Validate its production C
+formatters (`sensorarrayTextProtocol.c`, `sensorarrayConfigIdentity.c`), not stale copied examples. Canonical v2 wire carries `PROTO,version=2`, `CONFIG` snapshots, `B20` preview frames, `ADSFAULT*`, and full `session`/`bootId`/`rev`/`mgen`/`mrid`/`rgen`/`rrid`/`pgen`/`prid` identity fields plus `K` trailer consistency. Canonical mixed wire uses
 `rgen/rrid/pgen/prid`, `MR,s=<row>,m=CAP|VOLT|RES`, canonical `fmt`, comma-separated
 `D=` values, and the short-key `K` trailer. CRC covers exact `M` plus ordered
 `MR` bytes including LF.

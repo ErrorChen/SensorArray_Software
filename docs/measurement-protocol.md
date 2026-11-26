@@ -7,18 +7,11 @@ tests remain authoritative for real wire bytes.
 
 ## Contract status
 
-The firmware validation baseline is
-`8045e9e9ec9599533c52c15dfcb6002f79fd15f1`. The software revision under
-validation must be recorded separately because it changes during repair.
+The authoritative target firmware revision is
+`5cc4d7d1bae50278a1605861e4fbd178c56c3f83` (**Protocol v2**; earlier v1 baseline was `8045e9e9ec9599533c52c15dfcb6002f79fd15f1`).
+The software revision under validation must be recorded separately because it changes during repair.
 
-That firmware revision provides the established homogeneous CAP/VOLT/RES
-families, `MODE`, `ROWMODES`, heterogeneous `M/MR/K`, FF30 lifecycle events,
-internal rail telemetry, and battery last-good fields. The production C
-formatter in `main/output/sensorarrayTextProtocol.c` is the byte-level
-authority. It emits short mixed identity keys, long `MR` modes
-`CAP|VOLT|RES`, and comma-separated row data. Firmware `8045e9e9` completes
-homogeneous and heterogeneous `ROWMODES` transactions with `RMAPP` or `RMERR`;
-the Host retains strict request-ID correlation in both cases.
+Protocol v2 adds `PROTO,version=2` capability negotiation, `CONFIG` / `CONFIG?` atomic configuration authority snapshots (`session`, `bootId`, `rev`, `boundary`, `mgen/mrid`, `rgen/rrid`, `pgen/prid`, and per-domain terminal statuses `mterm*`/`pterm*`/`rterm*`), `B20` preview frames (isolated as `PreviewFrameEvent`), `ADSFAULT*` diagnostics (mapped with ESP-IDF 5.5.5 descriptions), `K` trailer identity consistency checks, and `valid <= acquired <= expected` mask invariants. Legacy `8045e9e9` homogeneous CAP/VOLT/RES families, `MODE`, `ROWMODES`, heterogeneous `M/MR/K`, `FF30` lifecycle events, internal/external rail telemetry, and battery last-good fields remain supported, while `UINT32_MAX` sentinels are normalized to `None`.
 
 The firmware schema is consumed once by
 `sensorarray_app.protocol.mixed_ascii.MixedMeasurementAsciiParser`. Replay

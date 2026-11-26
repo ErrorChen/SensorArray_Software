@@ -62,10 +62,23 @@ button.primary {
   color: #ffffff;
 }
 
+button.primary:hover:not(:disabled) {
+  border-color: #0b5e58;
+  background: #0b5e58;
+  color: #ffffff;
+}
+
 button.active,
 .segmented button.active {
   border-color: #274c77;
   background: #274c77;
+  color: #ffffff;
+}
+
+button.active:hover:not(:disabled),
+.segmented button.active:hover:not(:disabled) {
+  border-color: #1e3d61;
+  background: #1e3d61;
   color: #ffffff;
 }
 

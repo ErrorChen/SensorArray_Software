@@ -6,11 +6,20 @@ const minimumExtents: Record<ColourDomain, number> = {
   cap_absolute: 1,
   cap_delta: 0.5,
   voltage: 0.001,
+  voltage_ground: 0.001,
+  voltage_vss_relative: 0.001,
+  voltage_rail_normalized: 1,
   resistance: 1
 };
 
-export function colourDomainForMode(mode: MeasurementMode, displayMode: DisplayMode): ColourDomain {
-  if (mode === "VOLT") return "voltage";
+export function colourDomainForMode(
+  mode: MeasurementMode,
+  displayMode: DisplayMode,
+  voltageReference: "ground" | "vss_relative" | "rail_normalized" = "ground"
+): ColourDomain {
+  if (mode === "VOLT") {
+    return `voltage_${voltageReference}` as ColourDomain;
+  }
   if (mode === "RES") return "resistance";
   return displayMode === "delta_percent" ? "cap_delta" : "cap_absolute";
 }
@@ -18,18 +27,24 @@ export function colourDomainForMode(mode: MeasurementMode, displayMode: DisplayM
 export function resolveColourRange(
   data: HeatmapDatum[],
   snapshot: BackendSnapshotPayload,
-  domain: ColourDomain = colourDomainForMode(snapshot.measurement?.appliedMode ?? "CAP", snapshot.display.displayMode)
+  domain: ColourDomain = colourDomainForMode(
+    snapshot.measurement?.appliedMode ?? "CAP",
+    snapshot.display.displayMode,
+    snapshot.display.voltageReference ?? "ground"
+  )
 ): [number, number] {
   // New snapshots are authoritative and maintain frozen/last-good ranges per
-  // physical domain. The singular legacy field is only safe for homogeneous
-  // replay snapshots where it cannot mix pF, V, and ohms.
-  const authoritative = snapshot.display.colourRanges?.[domain];
+  // physical domain (including separate voltage reference domains). The singular
+  // legacy field is only safe for homogeneous replay snapshots.
+  const authoritative =
+    snapshot.display.colourRanges?.[domain] ??
+    (domain.startsWith("voltage_") ? snapshot.display.colourRanges?.voltage : undefined);
   if (isNondegenerateRange(authoritative)) {
     return [authoritative.min, authoritative.max];
   }
   const legacy = snapshot.display.colorRange;
   const hasTypedRanges = Boolean(snapshot.display.colourRanges);
-  // Firmware 8045e9e selects frame layout from all eight saved modes, even
+  // Firmware selects frame layout from all eight saved modes, even
   // when inactive configured rows are the only source of heterogeneity.
   const savedModes = snapshot.frame.rowModes ?? snapshot.matrix.modeByRow ?? [];
   const homogeneous = snapshot.frame.layout !== "MIXED" && savedModes.length === 8 && new Set(savedModes).size === 1;
@@ -46,7 +61,8 @@ export function resolveColourRange(
   }
   const minimum = Math.min(...values);
   const maximum = Math.max(...values);
-  if (domain === "voltage" || domain === "cap_delta") {
+  const symmetric = domain === "voltage" || domain === "voltage_ground" || domain === "cap_delta";
+  if (symmetric) {
     const extent = Math.max(Math.abs(minimum), Math.abs(maximum), minimumExtents[domain]) * 1.05;
     return [-extent, extent];
   }
@@ -63,7 +79,7 @@ export function resolveColourRange(
 
 function coldStartRange(domain: ColourDomain): [number, number] {
   const extent = minimumExtents[domain];
-  return domain === "voltage" || domain === "cap_delta" ? [-extent, extent] : [0, extent];
+  return domain === "voltage" || domain === "voltage_ground" || domain === "cap_delta" ? [-extent, extent] : [0, extent];
 }
 
 function isNondegenerateRange(value: { min: number | null; max: number | null } | undefined): value is { min: number; max: number } {

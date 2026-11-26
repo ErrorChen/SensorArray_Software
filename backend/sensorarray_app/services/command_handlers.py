@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from sensorarray_app.domain.models import CommandTransactionEvent
@@ -21,6 +20,8 @@ class CommandDomainHandlersMixin:
         phase: str,
         event: CommandTransactionEvent,
     ) -> dict[str, Any] | None:
+        if phase == "outcome_query_required":
+            return None
         if (
             command_type in {"mode", "row_modes"}
             and phase in {"accepted", "applied"}
@@ -58,7 +59,8 @@ class CommandDomainHandlersMixin:
                 if self.pendingMode is not None and event_mode != self.pendingMode:
                     return _rejected_transaction_result("rejectedMismatchedValue")
             if self.modeRequestId is not None and self.pendingMode is not None and event.requestId != self.modeRequestId:
-                return _rejected_transaction_result("rejectedMismatchedRequestId")
+                if not (phase == "rejected" and event.requestId is None):
+                    return _rejected_transaction_result("rejectedMismatchedRequestId")
         if command_type == "row_modes" and phase in {"accepted", "applied", "failed", "rejected", "error"}:
             event_profile_value = event.appliedValue or event.requestedValue
             if event_profile_value is not None:
@@ -73,7 +75,8 @@ class CommandDomainHandlersMixin:
                 and self.pendingRowModes is not None
                 and event.requestId != self.rowModeRequestId
             ):
-                return _rejected_transaction_result("rejectedMismatchedRequestId")
+                if not (phase == "rejected" and event.requestId is None):
+                    return _rejected_transaction_result("rejectedMismatchedRequestId")
         return None
 
     def _handle_state_snapshot(self, fields: dict[str, str]) -> None:
@@ -154,6 +157,16 @@ class CommandDomainHandlersMixin:
             self.rowsFrameSeq = event.frameSeq
             self.pendingRows = None
             self.rowsRequestId = None
+        elif event.phase in {"error", "failed", "rejected"}:
+            if self.rowsRequestId is None:
+                matches_error = event.requestId is None
+            else:
+                matches_error = event.requestId in {None, self.rowsRequestId}
+            if matches_error:
+                self.pendingRows = None
+                self.rowsRequestId = None
+                if event.error:
+                    self.protocolWarnings.append(f"ROWS rejected: {event.error}")
         elif event.phase == "snapshot" and event.appliedValue is not None:
             self.resync_authoritative(rows=int(event.appliedValue))
             self.rowsGeneration = event.generation
@@ -175,7 +188,7 @@ class CommandDomainHandlersMixin:
             self.modeRequestId = event.requestId
             self.transitionState = "accepted"
             self.modeError = ""
-            self.modePendingSince = time.time()
+            self.modePendingSince = self._monotonic()
             return False
         if event.phase == "applied":
             applied = _normalize_mode(str(event.appliedValue or event.requestedValue))
@@ -202,7 +215,7 @@ class CommandDomainHandlersMixin:
             if self.modeRequestId is None:
                 matches_error = event.requestId is None
             else:
-                matches_error = event.requestId == self.modeRequestId
+                matches_error = event.requestId in {None, self.modeRequestId}
             if matches_error:
                 self.transitionState = "error"
                 self.pendingMode = None
@@ -240,7 +253,7 @@ class CommandDomainHandlersMixin:
             self.rowModeRequestId = event.requestId
             self.rowModeTransitionState = "accepted"
             self.rowModeError = ""
-            self.rowModePendingSince = time.time()
+            self.rowModePendingSince = self._monotonic()
             return False
         if phase == "applied":
             applied = _normalize_row_modes(event.appliedValue or event.requestedValue)
@@ -269,7 +282,7 @@ class CommandDomainHandlersMixin:
             if self.rowModeRequestId is None:
                 matches_error = event.requestId is None
             else:
-                matches_error = event.requestId == self.rowModeRequestId
+                matches_error = event.requestId in {None, self.rowModeRequestId}
             if matches_error:
                 self.rowModeTransitionState = "error"
                 self.pendingRowModes = None

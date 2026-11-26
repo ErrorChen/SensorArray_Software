@@ -36,7 +36,11 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
       (measurement.pendingMode === requestingMode ||
         measurement.appliedMode === requestingMode ||
         measurement.transitionState === "error" ||
-        measurement.transitionState === "timeout")
+        measurement.transitionState === "timeout" ||
+        measurement.transitionState === "outcome_unknown" ||
+        measurement.transitionState === "resync_required" ||
+        measurement.transitionState === "resync_confirmed" ||
+        measurement.transitionState === "not_sent")
     ) {
       setRequestingMode(null);
     }
@@ -44,6 +48,10 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
 
   const view = useMemo(() => measurementControlView(snapshot, requestingMode), [requestingMode, snapshot]);
   const capRestartRequired = snapshot?.fdcIsolation?.restartRequired === true;
+  const authorityMode = snapshot?.configAuthority?.mode;
+  const isMixedActive = authorityMode === "MIXED" || snapshot?.frame?.layout === "MIXED";
+  const deviceState = snapshot?.measurement?.deviceState ?? snapshot?.configAuthority?.state;
+  const isNoActiveMode = authorityMode === "NONE" || deviceState === "SAFE" || deviceState === "UNINITIALISED";
 
   async function requestMode(mode: MeasurementMode): Promise<void> {
     if (!client || view.busy || requestingMode) {
@@ -79,7 +87,9 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
       <div className="panelHeader small">Measurement Mode</div>
       <div className="measurementApplied">
         <span>Applied mode</span>
-        <strong data-testid="measurement-applied-mode">{view.appliedMode}</strong>
+        <strong data-testid="measurement-applied-mode">
+          {isNoActiveMode ? "NONE" : isMixedActive ? "MIXED" : view.appliedMode}
+        </strong>
         {view.pendingMode ? (
           <span className="measurementPending" data-testid="measurement-pending-mode">
             {"\u2192"} {view.pendingMode}
@@ -91,16 +101,24 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
         {modes.map((mode) => (
           <button
             key={mode}
-            className={view.appliedMode === mode && !view.pendingMode ? "active" : ""}
+            className={!isMixedActive && !isNoActiveMode && view.appliedMode === mode && !view.pendingMode ? "active" : ""}
             disabled={!client || view.busy || requestingMode !== null || (mode === "CAP" && capRestartRequired)}
             title={mode === "CAP" && capRestartRequired ? "Restart the device to reinitialise FDC frontends before selecting CAP" : undefined}
-            aria-pressed={view.appliedMode === mode && !view.pendingMode}
+            aria-pressed={!isMixedActive && !isNoActiveMode && view.appliedMode === mode && !view.pendingMode}
             onClick={() => void requestMode(mode)}
           >
             {mode}
           </button>
         ))}
       </div>
+      {deviceState === "SAFE" ? (
+        <div className="inlineError compactMessage">Device reported SAFE state (no active measurement mode). Select CAP/RES or run Recover.</div>
+      ) : deviceState === "DEGRADED" || deviceState === "FAULT" ? (
+        <div className="inlineError compactMessage">Device reported {deviceState} state.</div>
+      ) : null}
+      {snapshot?.measurement?.resyncRequired ? (
+        <div className="modeOnlyNotice">Resync pending (`CONFIG?` / `STATE?`) before admitting frames.</div>
+      ) : null}
       {capRestartRequired ? <div className="modeOnlyNotice">CAP is unavailable while FDC shutdown is active. Restart the device first.</div> : null}
       <div className={`measurementTransition ${view.error || localError ? "error" : ""}`} data-testid="measurement-transition-state">
         {requestingMode ? `Requesting ${requestingMode}\u2026` : view.status}

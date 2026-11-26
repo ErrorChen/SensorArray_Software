@@ -17,9 +17,28 @@ export type MeasurementTransitionState =
   | "timeout"
   | "error"
   | "synced"
+  | "resync_confirmed"
   | "not_sent"
   | "outcome_unknown"
   | "resync_required";
+
+export type ConfigAuthoritySnapshot = {
+  known?: boolean;
+  sessionId?: string;
+  bootId?: number | null;
+  revision?: number;
+  appliedFrameBoundary?: number | null;
+  state?: string;
+  mode?: MatrixSnapshotMode | "NONE";
+  rows?: number;
+  profile?: RowMeasurementMode[];
+  modeGeneration?: number | null;
+  modeRequestId?: number | null;
+  rowsGeneration?: number | null;
+  rowsRequestId?: number | null;
+  profileGeneration?: number | null;
+  profileRequestId?: number | null;
+};
 
 export type VoltageRailSnapshot = {
   configured: boolean;
@@ -66,6 +85,7 @@ export type MeasurementSnapshot = {
   syncState?: string;
   resyncRequired?: boolean;
   expectedRestart?: boolean;
+  configAuthority?: ConfigAuthoritySnapshot | null;
   rail: VoltageRailSnapshot;
   railTelemetry?: RailTelemetry;
   rowProfile?: RowModeProfileSnapshot;
@@ -78,6 +98,7 @@ export type ConnectionSnapshot = {
   deviceLabel: string;
   generation: number;
   connectionGeneration?: number;
+  ownerToken?: string;
   reconnectAttempt?: number;
   reconnectBackoff?: number;
   deviceIdentity?: Record<string, unknown> | string | null;
@@ -98,8 +119,16 @@ export type FrameSnapshot = {
   rowModes?: RowMeasurementMode[];
   profileGeneration?: number | null;
   profileRequestId?: number | null;
+  modeGeneration?: number | null;
+  modeRequestId?: number | null;
+  rowsGeneration?: number | null;
+  rowsRequestId?: number | null;
   connectionGeneration?: number;
   bootId?: number | null;
+  firmwareSession?: string;
+  configRevision?: number | null;
+  boundarySeq?: number | null;
+  ownerToken?: string;
   expected?: boolean[][];
   acquired?: boolean[][];
   fresh?: boolean[][];
@@ -168,6 +197,9 @@ export type MatrixSnapshot = {
   scaleByRow?: number[];
   connectionGeneration?: number;
   bootId?: number | null;
+  firmwareSession?: string;
+  configRevision?: number | null;
+  boundarySeq?: number | null;
   quarantinedReason?: string;
 };
 
@@ -202,7 +234,14 @@ export type DisplaySnapshot = {
   colourRanges?: Partial<Record<ColourDomain, ColourRangeSnapshot>>;
 };
 
-export type ColourDomain = "cap_absolute" | "cap_delta" | "voltage" | "resistance";
+export type ColourDomain =
+  | "cap_absolute"
+  | "cap_delta"
+  | "voltage"
+  | "voltage_ground"
+  | "voltage_vss_relative"
+  | "voltage_rail_normalized"
+  | "resistance";
 
 export type ColourRangeSnapshot = {
   min: number | null;
@@ -288,7 +327,10 @@ export type BackendSnapshotPayload = {
   connection: ConnectionSnapshot;
   device?: DeviceLifecycleSnapshot;
   bootstrap?: Record<string, unknown>;
+  configAuthority?: ConfigAuthoritySnapshot | null;
   measurement: MeasurementSnapshot;
+  adsFaults?: Array<Record<string, unknown>>;
+  previewFrame?: Record<string, unknown> | null;
   frame: FrameSnapshot;
   matrix: MatrixSnapshot;
   capacitance?: CapacitanceSnapshot;
@@ -333,6 +375,7 @@ export type TransportLifecycleSnapshot = {
   state: string;
   connectionGeneration: number;
   sessionGeneration: number;
+  ownerToken?: string;
   reconnectAttempt: number;
   reconnectBackoff: number;
   deviceIdentity: Record<string, unknown> | string | null;
@@ -353,6 +396,7 @@ export type DeviceLifecycleSnapshot = {
   lastError: string | null;
   protocol: Record<string, unknown> | null;
   build: Record<string, unknown> | null;
+  configAuthority?: ConfigAuthoritySnapshot | null;
   lifecycleEvents: Array<Record<string, unknown>>;
 };
 
@@ -412,6 +456,9 @@ export type HistoryPayload = {
   selectionRevision: number;
   title: string;
   unit: string;
+  voltageReference?: "ground" | "vss_relative" | "rail_normalized";
+  connectionGeneration?: number;
+  firmwareSession?: string;
   revision: number;
   latestN?: number;
   series: HistorySeries[];
@@ -636,6 +683,12 @@ export type SerialPort = {
   hwid: string;
   label: string;
   value: string;
+  usbRole?: string;
+  supported?: boolean;
+  interfaceRole?: string;
+  vid?: number | null;
+  pid?: number | null;
+  serialNumber?: string;
 };
 
 export type SerialPortsResponse = {

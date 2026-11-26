@@ -58,6 +58,14 @@ class MatrixSnapshot:
     connectionGeneration: int = 0
     bootId: int | None = None
     quarantinedReason: str = ""
+    firmwareSession: str = ""
+    configRevision: int | None = None
+    boundarySeq: int | None = None
+    modeGeneration: int | None = None
+    modeRequestId: int | None = None
+    rowsGeneration: int | None = None
+    rowsRequestId: int | None = None
+    ownerToken: str = ""
 
 
 def clone_matrix_snapshot(source: MatrixSnapshot) -> MatrixSnapshot:
@@ -105,6 +113,14 @@ def clone_matrix_snapshot(source: MatrixSnapshot) -> MatrixSnapshot:
         connectionGeneration=source.connectionGeneration,
         bootId=source.bootId,
         quarantinedReason=source.quarantinedReason,
+        firmwareSession=source.firmwareSession,
+        configRevision=source.configRevision,
+        boundarySeq=source.boundarySeq,
+        modeGeneration=source.modeGeneration,
+        modeRequestId=source.modeRequestId,
+        rowsGeneration=source.rowsGeneration,
+        rowsRequestId=source.rowsRequestId,
+        ownerToken=source.ownerToken,
     )
 
 
@@ -122,6 +138,12 @@ def build_empty_snapshot(
     connection_generation: int,
     boot_id: int | None,
     quarantined_reason: str,
+    firmware_session: str = "",
+    config_revision: int | None = None,
+    boundary_seq: int | None = None,
+    rows_generation: int | None = None,
+    rows_request_id: int | None = None,
+    owner_token: str = "",
 ) -> MatrixSnapshot:
     mixed = len(set(row_modes)) > 1
     compatibility_mode = row_modes[0] if mixed else applied_mode
@@ -165,6 +187,14 @@ def build_empty_snapshot(
         connectionGeneration=connection_generation,
         bootId=boot_id,
         quarantinedReason=quarantined_reason,
+        firmwareSession=firmware_session,
+        configRevision=config_revision,
+        boundarySeq=boundary_seq,
+        modeGeneration=gate_generation,
+        modeRequestId=gate_request_id,
+        rowsGeneration=rows_generation,
+        rowsRequestId=rows_request_id,
+        ownerToken=owner_token,
     )
 
 

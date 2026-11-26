@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sensorarray_app.domain.models import (
     CapacitanceFrame,
@@ -20,12 +20,18 @@ from sensorarray_app.protocol.log_protocol import TextLogProtocol
 from sensorarray_app.protocol.measurement_ascii import MeasurementAsciiParser
 from sensorarray_app.protocol.mixed_ascii import MixedMeasurementAsciiParser
 
+MAX_TEXT_BUFFER_BYTES = 65_536
+MAX_LINE_BYTES = 4096
+MAX_STREAM_STATES = 32
+MAX_DIAGNOSTIC_RAW_LEN = 512
+
 
 @dataclass
 class _StreamState:
     cap: CapAsciiParser
     measurement: MeasurementAsciiParser
     mixed: MixedMeasurementAsciiParser
+    legacy_binary: LegacyFastBinaryVoltageProtocol = field(default_factory=LegacyFastBinaryVoltageProtocol)
     activeFrameType: str | None = None
 
 
@@ -38,7 +44,8 @@ class ProtocolRegistry:
         self.legacy_matv = LegacyMatvProtocol()
         self.log_protocol = TextLogProtocol()
         self.ble_fragments = BleFragmentReassembler()
-        self._text_buffers: dict[tuple[str, str, int], bytearray] = {}
+        self._require_identity = False
+        self._text_buffers: dict[tuple[str, str, str, int], bytearray] = {}
         self._feed_count = 0
         self._cap_count = 0
         self._voltage_count = 0
@@ -46,11 +53,20 @@ class ProtocolRegistry:
         self._mixed_count = 0
         self._log_count = 0
         self._reject_count = 0
-        self._streamStates: dict[tuple[str, str, int], _StreamState] = {}
+        self._streamStates: dict[tuple[str, str, str, int], _StreamState] = {}
+
+    def set_require_identity(self, required: bool) -> None:
+        flag = bool(required)
+        self._require_identity = flag
+        self.cap.require_identity = flag
+        self.measurement.require_identity = flag
+        self.mixed.require_identity = flag
+        for state in self._streamStates.values():
+            state.cap.require_identity = flag
+            state.measurement.require_identity = flag
+            state.mixed.require_identity = flag
 
     def reset_session(self) -> None:
-        """Clear all partial protocol state before accepting a new session."""
-
         self.cap.reset()
         self.measurement.reset()
         self.mixed.reset()
@@ -58,15 +74,20 @@ class ProtocolRegistry:
         self.ble_fragments.reset()
         self._text_buffers.clear()
         self._streamStates.clear()
+        self.set_require_identity(False)
 
     def reset_connection(self) -> None:
-        """Discard only connection-scoped framing/reassembly state.
-
-        A reconnect is not evidence of an MCU reboot, but partial ASCII lines
-        and BLE G envelopes can never cross a physical link epoch.
-        """
-
         self.reset_session()
+
+    def check_timeouts(self, now_monotonic_ns: int) -> list[DomainEvent]:
+        events: list[DomainEvent] = []
+        self.ble_fragments.expire(now_monotonic_ns)
+        for state in list(self._streamStates.values()):
+            events.extend(state.cap.check_timeout(now_monotonic_ns))
+            events.extend(state.measurement.check_timeout(now_monotonic_ns))
+            events.extend(state.mixed.check_timeout(now_monotonic_ns))
+            self._sync_active_frame_type(state)
+        return events
 
     def feed(self, envelope: TransportEnvelope) -> list[DomainEvent]:
         normalized = _normalized_envelope(envelope)
@@ -76,6 +97,8 @@ class ProtocolRegistry:
                 normalized.channel,
                 normalized.rawPayload,
                 normalized.receivedMonotonicNs,
+                owner_token=normalized.ownerToken,
+                connection_generation=normalized.connectionGeneration,
             ):
                 events.extend(self.feed(_replace_envelope(normalized, channel, payload)))
             return events
@@ -83,26 +106,62 @@ class ProtocolRegistry:
 
     def _feed_routed(self, envelope: TransportEnvelope) -> list[DomainEvent]:
         self._feed_count += 1
-        if envelope.rawPayload.startswith(MAGIC_BYTES) or self.legacy_binary._buffer:
-            return self.legacy_binary.feed(envelope)
-        events = self._feed_text(envelope)
+        key = (envelope.ownerToken, envelope.source, envelope.channel, envelope.sessionGeneration)
+        state = self._stream_state(key)
+        if envelope.rawPayload.startswith(MAGIC_BYTES) or state.legacy_binary.has_active_magic(envelope.receivedMonotonicNs):
+            binary_events = state.legacy_binary.feed(envelope)
+            if binary_events or state.legacy_binary.has_active_magic(envelope.receivedMonotonicNs):
+                return binary_events
+        events = self._feed_text(envelope, key, state)
         self._count_events(events)
         events.extend(self._diagnostic_event(envelope))
         return events
 
-    def _feed_text(self, envelope: TransportEnvelope) -> list[DomainEvent]:
-        key = (envelope.source, envelope.channel, envelope.sessionGeneration)
-        state = self._stream_state(key)
+    def _feed_text(
+        self,
+        envelope: TransportEnvelope,
+        key: tuple[str, str, str, int],
+        state: _StreamState,
+    ) -> list[DomainEvent]:
         buffer = self._text_buffers.setdefault(key, bytearray())
         buffer.extend(envelope.rawPayload)
         events: list[DomainEvent] = []
+        if len(buffer) > MAX_TEXT_BUFFER_BYTES and b"\n" not in buffer:
+            discarded = bytes(buffer[:MAX_DIAGNOSTIC_RAW_LEN])
+            buffer.clear()
+            events.append(
+                ParserErrorEvent(
+                    source=envelope.source,
+                    channel=envelope.channel,
+                    reason="line_too_long",
+                    detail="unterminated text stream exceeded buffer limit",
+                    sessionGeneration=envelope.sessionGeneration,
+                    rawText=discarded.decode("ascii", errors="replace"),
+                )
+            )
+            return events
+
         while True:
             newline = buffer.find(b"\n")
             if newline < 0:
                 break
             raw_line = bytes(buffer[: newline + 1])
             del buffer[: newline + 1]
+            if len(raw_line) > MAX_LINE_BYTES:
+                self._reset_active_frame(state)
+                events.append(
+                    ParserErrorEvent(
+                        source=envelope.source,
+                        channel=envelope.channel,
+                        reason="line_too_long",
+                        detail=f"line length {len(raw_line)} exceeded {MAX_LINE_BYTES} bytes",
+                        sessionGeneration=envelope.sessionGeneration,
+                        rawText=raw_line[:MAX_DIAGNOSTIC_RAW_LEN].decode("ascii", errors="replace").rstrip("\r\n"),
+                    )
+                )
+                continue
             protocolEvents = self._feed_current_line(raw_line, envelope, state)
+            self._sync_active_frame_type(state)
             for event in protocolEvents:
                 if isinstance(event, LogRecord):
                     if event.tag == "WIRE_INTERLEAVE":
@@ -118,30 +177,44 @@ class ProtocolRegistry:
         events.extend(state.cap.check_timeout(envelope.receivedMonotonicNs, envelope))
         events.extend(state.measurement.check_timeout(envelope.receivedMonotonicNs, envelope))
         events.extend(state.mixed.check_timeout(envelope.receivedMonotonicNs, envelope))
+        self._sync_active_frame_type(state)
+        return events
+
+    def _sync_active_frame_type(self, state: _StreamState) -> None:
         if state.activeFrameType == "C" and not state.cap.hasPendingFrame:
             state.activeFrameType = None
         elif state.activeFrameType in {"V", "R"} and not state.measurement.hasPendingFrame:
             state.activeFrameType = None
         elif state.activeFrameType == "M" and not state.mixed.hasPendingFrame:
             state.activeFrameType = None
-        return events
 
-    def _stream_state(self, key: tuple[str, str, int]) -> _StreamState:
+    def _stream_state(self, key: tuple[str, str, str, int]) -> _StreamState:
         state = self._streamStates.get(key)
         if state is None:
+            while len(self._streamStates) >= MAX_STREAM_STATES:
+                oldest_key = next(iter(self._streamStates))
+                self._streamStates.pop(oldest_key, None)
+                self._text_buffers.pop(oldest_key, None)
             if not self._streamStates:
-                state = _StreamState(self.cap, self.measurement, self.mixed)
+                state = _StreamState(self.cap, self.measurement, self.mixed, self.legacy_binary)
             else:
                 state = _StreamState(
-                    CapAsciiParser(circuit_offset_pf=self.cap.circuit_offset_pf),
-                    MeasurementAsciiParser(),
-                    MixedMeasurementAsciiParser(circuitOffsetPf=self.cap.circuit_offset_pf),
+                    CapAsciiParser(
+                        circuit_offset_pf=self.cap.circuit_offset_pf,
+                        require_identity=self._require_identity,
+                    ),
+                    MeasurementAsciiParser(require_identity=self._require_identity),
+                    MixedMeasurementAsciiParser(
+                        circuitOffsetPf=self.cap.circuit_offset_pf,
+                        require_identity=self._require_identity,
+                    ),
                 )
             self._streamStates[key] = state
-        # Backend display settings historically update registry.cap directly.
-        # Mirror that value into every channel-specific CAP adapter.
         state.cap.circuit_offset_pf = self.cap.circuit_offset_pf
         state.mixed.circuitOffsetPf = self.cap.circuit_offset_pf
+        state.cap.require_identity = self._require_identity
+        state.measurement.require_identity = self._require_identity
+        state.mixed.require_identity = self._require_identity
         return state
 
     def _feed_current_line(
@@ -166,7 +239,7 @@ class ProtocolRegistry:
                     reason="strict_ascii",
                     detail="non-ASCII text protocol line",
                     sessionGeneration=envelope.sessionGeneration,
-                    rawText=rawLine.hex(" "),
+                    rawText=rawLine[:MAX_DIAGNOSTIC_RAW_LEN].hex(" "),
                 )
             ]
 
@@ -183,7 +256,7 @@ class ProtocolRegistry:
                 channel=envelope.channel,
                 tag="WIRE_INTERLEAVE",
                 severity="warning",
-                rawText=line,
+                rawText=line[:MAX_DIAGNOSTIC_RAW_LEN],
                 parsedFields={
                     "prefixTag": prefix.split(",", maxsplit=1)[0].strip() or "UNKNOWN",
                     "embeddedTag": header.split(",", maxsplit=1)[0],
@@ -194,6 +267,7 @@ class ProtocolRegistry:
                 },
                 recognised=True,
                 sessionGeneration=envelope.sessionGeneration,
+                ownerToken=envelope.ownerToken,
             )
             recovered_line = (header + "\n").encode("ascii")
             return [recovery, *self._feed_current_line(recovered_line, envelope, state)]
@@ -217,11 +291,6 @@ class ProtocolRegistry:
             events.extend(state.measurement.feed_line(rawLine, envelope))
             return events
         if tag == "M":
-            # Firmware also owns a diagnostic `M,stage=...,reason=...` log tag
-            # (BLE memory/allocation telemetry).  Only the frame header has
-            # the complete mixed identity/geometry signature.  Treating every
-            # `M` log as a frame would create a false parser reject and could
-            # interrupt a legitimate stream on the same transport.
             if not _looks_like_mixed_header(line):
                 return state.cap.feed_line(rawLine, envelope)
             if state.activeFrameType == "C":
@@ -240,8 +309,6 @@ class ProtocolRegistry:
         if tag.startswith("P") and tag[1:].isdigit():
             if state.activeFrameType in {"V", "R"}:
                 return state.measurement.feed_line(rawLine, envelope)
-            # P50 is a normal summary outside a V/R frame. Other orphan P rows
-            # are rejected by the V/R parser instead of being mistaken for CAP.
             if tag == "P50" or state.activeFrameType == "C":
                 return state.cap.feed_line(rawLine, envelope)
             return state.measurement.feed_line(rawLine, envelope)
@@ -253,11 +320,10 @@ class ProtocolRegistry:
             if activeFrameType == "M":
                 return state.mixed.feed_line(rawLine, envelope)
             return state.cap.feed_line(rawLine, envelope)
-        # Runtime log records can be interleaved between frame lines on the
-        # shared Serial stream.  Only C/V/R/D/P/K are measurement grammar;
-        # other tags remain observable logs and must not destroy a pending
-        # CRC frame.
         return state.cap.feed_line(rawLine, envelope)
+
+    def _reset_active_frame(self, state: _StreamState) -> bool:
+        return _reset_active_frame(state)
 
     def _count_events(self, events: list[DomainEvent]) -> None:
         for event in events:
@@ -330,6 +396,7 @@ def _replace_envelope(envelope: TransportEnvelope, channel: str, payload: bytes)
         metadata=dict(envelope.metadata),
         connectionGeneration=envelope.connectionGeneration,
         bootId=envelope.bootId,
+        ownerToken=envelope.ownerToken,
     )
 
 
@@ -350,16 +417,6 @@ def _looks_like_mixed_header(line: str) -> bool:
 
 
 def _embedded_frame_header(line: str) -> tuple[int, str] | None:
-    """Find a complete 8045 header spliced into another firmware line.
-
-    Exact firmware 8045 can write high-volume diagnostic ``printf`` output
-    concurrently with the USB sink's complete-frame ``fwrite``.  On the real
-    CDC stream this occasionally produces ``PFU,...actiC,seq=...`` or a new C
-    header in the middle of an old D line.  Match the full geometry/identity
-    signature so arbitrary log text containing ``C,`` is never promoted into
-    measurement authority.
-    """
-
     candidates: list[tuple[int, str]] = []
     for marker in ("C,seq=", "V,seq=", "R,seq=", "M,seq="):
         offset = line.find(marker, 1)
@@ -372,12 +429,12 @@ def _embedded_frame_header(line: str) -> tuple[int, str] | None:
             for item in header.split(",")[1:]
             if "=" in item
         }
-        common = {"seq", "ts", "rows", "cells", "n"}
-        if tag == "C" and common | {"gen", "rid", "expected", "acquired", "fmt"} <= fields:
+        common_cvr = {"seq", "ts", "rows", "cells", "n"}
+        if tag == "C" and common_cvr | {"gen", "rid", "expected", "acquired", "fmt"} <= fields:
             return offset, header
-        if tag in {"V", "R"} and common | {"gen", "rid", "mode", "unit", "scale", "valid", "fresh", "error", "fmt"} <= fields:
+        if tag in {"V", "R"} and common_cvr | {"gen", "rid", "mode", "unit", "scale", "valid", "fresh", "error", "fmt"} <= fields:
             return offset, header
-        if tag == "M" and _looks_like_mixed_header(header) and common <= fields:
+        if tag == "M" and _looks_like_mixed_header(header) and {"seq", "ts", "rows", "cells", "expected", "acquired", "fmt"} <= fields:
             return offset, header
     return None
 

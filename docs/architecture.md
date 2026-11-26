@@ -55,9 +55,10 @@ firmware formatter or BLE notification path produced the fixture bytes.
 
 ## Transport contracts
 
-- One active transport and one device session at a time.
-- Session generation changes on transport switch, new device, and Replay
-  restart. Late events from old sessions are ignored.
+- One active transport and one device session at a time (`ownerToken` + `sessionGeneration` epoch isolation).
+- Session generation and `ownerToken` change on transport switch, new device, and Replay restart. Stale events from superseded links are dropped before mutating controller state.
+- `ConfigArbiter` (`backend/sensorarray_app/services/config_arbiter.py`) serializes `MODE`/`ROWS`/`ROWMODES` writes and reconciles `CONFIG` snapshots and domain terminals (`C.gen/rid` for `ROWS`, `V/R.gen/rid` for `MODE`, `pgen/prid` for `ROWMODES`).
+- `MatrixHistoryStore` uses interned string tables (< 80 MB for 18,000 frames) and shared `voltage_transform.py` for snapshot and trend parity.
 - BLE uses one client with existing `FF11` CTRL TX, `FF20` DATA, and `FF30` LOG
   subscriptions. Fragment reassembly precedes registry routing.
 - `MACK`/`RMACK` from `FF11` and `MAPP`/`RMAPP` from `FF30` converge at

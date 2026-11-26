@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 import numpy as np
 
+from sensorarray_app.domain.config_identity import FrameIdentity
+
 RowMeasurementMode = Literal["CAP", "VOLT", "RES"]
 WireRowMeasurementMode = Literal["CAP", "VOLT", "RES", "NONE"]
 
@@ -139,6 +141,8 @@ class CapacitanceFrame:
     acquisitionMasksKnown: bool = False
     connectionGeneration: int = 0
     bootId: int | None = None
+    identity: FrameIdentity | None = None
+    ownerToken: str = ""
 
     @property
     def expectedBits(self) -> int:
@@ -210,6 +214,8 @@ class MeasurementFrame:
     acquisitionMasksKnown: bool = False
     connectionGeneration: int = 0
     bootId: int | None = None
+    identity: FrameIdentity | None = None
+    ownerToken: str = ""
 
     @property
     def expectedBits(self) -> int:
@@ -302,9 +308,9 @@ class RowMeasurement:
                 raise ValueError("pgaValues and pgaBypassMask must be supplied together")
             if self.pgaValues is not None and not np.array_equal(
                 np.asarray(self.pgaBypassMask, dtype=bool),
-                np.asarray(self.pgaValues, dtype=np.uint8) == 0,
+                (np.asarray(self.pgaValues, dtype=np.uint8) == 0) & acquiredMask & validMask,
             ):
-                raise ValueError("pgaBypassMask must match zero-valued PGA literals")
+                raise ValueError("pgaBypassMask must match zero-valued PGA literals on valid acquired cells")
 
 
 @dataclass(frozen=True)
@@ -338,6 +344,8 @@ class MixedMeasurementFrame:
     acquiredMask: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
     connectionGeneration: int = 0
     bootId: int | None = None
+    identity: FrameIdentity | None = None
+    ownerToken: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "profile", normalize_wire_mixed_profile(self.profile, self.rows))

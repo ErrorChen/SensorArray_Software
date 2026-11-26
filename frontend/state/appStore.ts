@@ -28,16 +28,36 @@ export function snapshotForDisplay(
   incoming: BackendSnapshotPayload,
   currentVisual: BackendSnapshotPayload | null
 ): BackendSnapshotPayload {
-  if (incoming.display.pauseDisplay && currentVisual) {
+  if (!currentVisual) {
+    return incoming;
+  }
+  const connState = (incoming.connection?.state ?? "disconnected").toLowerCase();
+  if (!sameProvenance(incoming, currentVisual)) {
+    return incoming;
+  }
+  if (!incoming.frame.valid && (["disconnected", "connecting", "reconnecting"].includes(connState) || Boolean(incoming.frame.quarantinedReason))) {
+    return incoming;
+  }
+  if (incoming.display.pauseDisplay) {
     return frozenVisualWithCurrentStatus(incoming, currentVisual);
   }
-  if (currentVisual && !measurementMatrixIsCurrent(incoming, currentVisual)) {
+  if (!measurementMatrixIsCurrent(incoming, currentVisual)) {
     return frozenVisualWithCurrentStatus(incoming, currentVisual);
   }
   return incoming;
 }
 
 export function measurementMatrixIsCurrent(incoming: BackendSnapshotPayload, currentVisual: BackendSnapshotPayload | null): boolean {
+  const sameSessionContext = !currentVisual || sameProvenance(incoming, currentVisual);
+  const authority = incoming.configAuthority ?? incoming.measurement?.configAuthority;
+  if (authority?.known && incoming.frame.valid && incoming.frame.firmwareSession) {
+    if (incoming.frame.firmwareSession !== authority.sessionId) {
+      return false;
+    }
+    if (typeof incoming.frame.configRevision === "number" && typeof authority.revision === "number" && incoming.frame.configRevision !== authority.revision) {
+      return false;
+    }
+  }
   if (incoming.frame.layout === "MIXED") {
     const profile = incoming.measurement?.rowProfile;
     if (
@@ -63,6 +83,7 @@ export function measurementMatrixIsCurrent(incoming: BackendSnapshotPayload, cur
     }
     const currentGeneration = currentVisual?.frame.profileGeneration;
     if (
+      sameSessionContext &&
       currentVisual?.frame.layout === "MIXED" &&
       typeof currentGeneration === "number" &&
       typeof incoming.frame.profileGeneration === "number" &&
@@ -95,13 +116,14 @@ export function measurementMatrixIsCurrent(incoming: BackendSnapshotPayload, cur
   }
   if (appliedMode === "CAP") {
     // CAP frame gen/rid belongs to ROWS, not to the MODE transaction.  The
-    // MAPP sequence is the only authoritative mode boundary for CAP.
-    const boundarySeq = profileAuthority?.frameSeq ?? incoming.measurement?.frameSeq;
+    // MAPP/CONFIG sequence is the only authoritative mode boundary for CAP.
+    const boundarySeq = authority?.appliedFrameBoundary ?? profileAuthority?.frameSeq ?? incoming.measurement?.frameSeq;
     if (typeof boundarySeq === "number" && typeof incoming.frame.seq === "number" && incoming.frame.seq < boundarySeq) {
       return false;
     }
     const currentSeq = currentVisual?.frame.seq;
     return !(
+      sameSessionContext &&
       currentVisual &&
       effectiveHomogeneousMode(currentVisual) === "CAP" &&
       typeof currentSeq === "number" &&
@@ -109,13 +131,14 @@ export function measurementMatrixIsCurrent(incoming: BackendSnapshotPayload, cur
       incoming.frame.seq < currentSeq
     );
   }
-  const appliedGeneration = profileAuthority?.generation ?? incoming.measurement?.generation;
-  const matrixGeneration = incoming.matrix.generation;
-  if (typeof appliedGeneration === "number" && matrixGeneration !== appliedGeneration) {
+  const appliedGeneration = authority?.modeGeneration ?? profileAuthority?.generation ?? incoming.measurement?.generation;
+  const matrixGeneration = incoming.frame.modeGeneration ?? incoming.matrix.generation;
+  if (typeof appliedGeneration === "number" && typeof matrixGeneration === "number" && matrixGeneration !== appliedGeneration) {
     return false;
   }
-  const currentGeneration = currentVisual?.matrix.generation;
+  const currentGeneration = currentVisual?.frame.modeGeneration ?? currentVisual?.matrix.generation;
   if (
+    sameSessionContext &&
     currentVisual &&
     effectiveHomogeneousMode(currentVisual) === appliedMode &&
     typeof currentGeneration === "number" &&
@@ -163,10 +186,27 @@ function effectiveHomogeneousMode(snapshot: BackendSnapshotPayload | null): "CAP
   return homogeneousProfileAuthority(snapshot)?.mode ?? appliedMeasurementMode(snapshot);
 }
 
+function sameProvenance(incoming: BackendSnapshotPayload, currentVisual: BackendSnapshotPayload): boolean {
+  return (
+    incoming.connection.mode === currentVisual.connection.mode &&
+    (incoming.connection.connectionGeneration ?? 0) === (currentVisual.connection.connectionGeneration ?? 0) &&
+    (incoming.connection.ownerToken ?? "") === (currentVisual.connection.ownerToken ?? "") &&
+    (incoming.device?.bootId ?? null) === (currentVisual.device?.bootId ?? null) &&
+    (incoming.frame.firmwareSession ?? "") === (currentVisual.frame.firmwareSession ?? "")
+  );
+}
+
 function frozenVisualWithCurrentStatus(incoming: BackendSnapshotPayload, currentVisual: BackendSnapshotPayload): BackendSnapshotPayload {
   return {
     ...currentVisual,
+    transport: incoming.transport,
     connection: incoming.connection,
+    device: incoming.device,
+    bootstrap: incoming.bootstrap,
+    configAuthority: incoming.configAuthority,
+    measurement: incoming.measurement,
+    adsFaults: incoming.adsFaults,
+    previewFrame: incoming.previewFrame,
     logs: incoming.logs,
     discovery: incoming.discovery,
     display: incoming.display,
@@ -174,6 +214,13 @@ function frozenVisualWithCurrentStatus(incoming: BackendSnapshotPayload, current
     diagnostics: incoming.diagnostics,
     battery: incoming.battery,
     ads: incoming.ads,
-    rates: incoming.rates
+    rates: incoming.rates,
+    rail: incoming.rail,
+    voltage: incoming.voltage,
+    fdcIsolation: incoming.fdcIsolation,
+    usbStream: incoming.usbStream,
+    calibration: incoming.calibration,
+    performance: incoming.performance,
+    recording: incoming.recording
   };
 }

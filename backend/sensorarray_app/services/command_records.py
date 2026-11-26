@@ -33,6 +33,10 @@ class CommandRecord:
     outcomeSource: str = "wire"
     bootId: int | None = None
     terminalCount: int = 0
+    sentMonotonic: float = field(default_factory=time.monotonic)
+    firmwareSession: str = ""
+    acceptedConnection: int = 0
+    reconciliationConnection: int | None = None
 
     @property
     def requestedRows(self) -> int | None:
@@ -40,7 +44,7 @@ class CommandRecord:
 
 
 class CommandLedgerMixin:
-    """Audit ledger, wire dispatch, record matching, and timeout mechanics."""
+    """Audit ledger, wire dispatch, record matching, and monotonic timeout mechanics."""
 
     def _mark_inflight_outcome_unknown(self) -> None:
         for record in self._commands.values():
@@ -72,13 +76,37 @@ class CommandLedgerMixin:
             record.state = "RESYNC_CONFIRMED_APPLIED" if applied else "RESYNC_CONFIRMED_NOT_APPLIED"
             record.appliedTime = time.time()
             record.outcomeSource = "state_resync"
+            record.reconciliationConnection = self.connectionGeneration
             return
 
-    def timeout_old(self, seconds: float = 5.0) -> None:
-        now = time.time()
+    def cancel_pending_wait(self, reason: str = "cancelled") -> None:
+        """Release transient local pending state safely on disconnect/stop without fabricating outcomes."""
+
         for record in self._commands.values():
-            if record.state not in {"REQUESTED", "ACCEPTED"} or now - record.sentTime <= seconds:
+            if record.state in {"REQUESTED", "ACCEPTED"}:
+                record.state = "OUTCOME_UNKNOWN"
+                record.error = reason
+        if self.pendingMode is not None:
+            self.transitionState = "outcome_unknown"
+            self.modeError = reason
+            self.modePendingSince = None
+        if self.pendingRowModes is not None:
+            self.rowModeTransitionState = "outcome_unknown"
+            self.rowModeError = reason
+            self.rowModePendingSince = None
+        if self.pendingRows is not None:
+            self.protocolWarnings.append(f"ROWS wait interrupted: {reason}")
+        self.resyncRequired = True
+        if self.syncState == "synced":
+            self.syncState = "resync_required"
+
+    def timeout_old(self, seconds: float = 5.0) -> bool:
+        now_mono = time.monotonic()
+        newly_timed_out = False
+        for record in self._commands.values():
+            if record.state not in {"REQUESTED", "ACCEPTED"} or now_mono - record.sentMonotonic <= seconds:
                 continue
+            newly_timed_out = True
             record.state = "OUTCOME_UNKNOWN"
             record.timeoutObserved = True
             record.error = "Timed out observing a terminal event; firmware outcome is unknown"
@@ -97,22 +125,44 @@ class CommandLedgerMixin:
             self.pendingMode is not None
             and self.modePendingSince is not None
             and self.transitionState in {"requested", "accepted"}
-            and now - self.modePendingSince > seconds
+            and now_mono - self.modePendingSince > seconds
         ):
+            newly_timed_out = True
             self.transitionState = "outcome_unknown"
             self.modeError = "Timed out observing MAPP/MERR; firmware outcome is unknown"
         if (
             self.pendingRowModes is not None
             and self.rowModePendingSince is not None
             and self.rowModeTransitionState in {"requested", "accepted"}
-            and now - self.rowModePendingSince > seconds
+            and now_mono - self.rowModePendingSince > seconds
         ):
+            newly_timed_out = True
             self.rowModeTransitionState = "outcome_unknown"
             self.rowModeError = "Timed out observing RMAPP/RMERR; firmware outcome is unknown"
+        if newly_timed_out:
+            self.resyncRequired = True
+            self.syncState = "resync_required"
+        return newly_timed_out
 
     def _new_record(self, command_type: str, command: str, requested_value: Any) -> CommandRecord:
         local_id = next(self._ids)
-        record = CommandRecord(local_id, command_type, command, requested_value, "REQUESTED", time.time())
+        current_session = (
+            self.arbiter.state.currentAuthority.sessionId
+            if getattr(self, "arbiter", None) and self.arbiter.state.currentAuthority is not None
+            else ""
+        )
+        record = CommandRecord(
+            localId=local_id,
+            commandType=command_type,
+            command=command,
+            requestedValue=requested_value,
+            state="REQUESTED",
+            sentTime=time.time(),
+            sentMonotonic=time.monotonic(),
+            bootId=self.bootId,
+            firmwareSession=current_session,
+            acceptedConnection=self.connectionGeneration,
+        )
         self._commands[local_id] = record
         return record
 
@@ -171,11 +221,16 @@ class CommandLedgerMixin:
         if event.requestId is not None:
             for record in reversed(list(self._commands.values())):
                 if record.commandType == command_type and record.firmwareId == event.requestId:
+                    if record.firmwareSession and event.firmwareSession and record.firmwareSession != event.firmwareSession:
+                        continue
                     return record
             if str(event.phase).lower() != "accepted":
-                return None
+                if str(event.phase).lower() not in {"rejected", "failed", "error", "outcome_query_required"}:
+                    return None
         for record in reversed(list(self._commands.values())):
             if record.commandType != command_type or record.state not in {"REQUESTED", "ACCEPTED", "OUTCOME_UNKNOWN"}:
+                continue
+            if record.firmwareSession and event.firmwareSession and record.firmwareSession != event.firmwareSession:
                 continue
             if event.requestId is not None and record.firmwareId is not None and record.firmwareId != event.requestId:
                 continue

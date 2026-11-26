@@ -13,6 +13,7 @@ export class SnapshotWebSocket {
   private stopped = false;
   private reconnectTimer: number | null = null;
   private lastErrorAt = 0;
+  private reconnectAttempt = 0;
 
   constructor(
     private readonly baseUrl: string,
@@ -21,42 +22,70 @@ export class SnapshotWebSocket {
 
   start(): void {
     this.stopped = false;
+    this.reconnectAttempt = 0;
     this.open();
   }
 
   stop(): void {
     this.stopped = true;
+    this.reconnectAttempt = 0;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.socket?.close();
+    const current = this.socket;
     this.socket = null;
+    current?.close();
     setWebSocketConnected(false);
   }
 
   private open(): void {
-    this.handlers.onConnectionStatus(this.socket ? "reconnecting" : "connecting");
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.handlers.onConnectionStatus(this.socket || this.reconnectAttempt > 0 ? "reconnecting" : "connecting");
     const url = toWebSocketUrl(this.baseUrl);
-    this.socket = new WebSocket(`${url}/ws`);
-    this.socket.onopen = () => {
+    const socket = new WebSocket(`${url}/ws`);
+    this.socket = socket;
+    socket.onopen = () => {
+      if (this.socket !== socket) {
+        return;
+      }
+      this.reconnectAttempt = 0;
       setWebSocketConnected(true);
       this.handlers.onConnectionStatus("connected");
     };
-    this.socket.onmessage = (event) => {
-      const message = JSON.parse(event.data) as WebSocketMessage;
-      this.handlers.onMessage(message);
+    socket.onmessage = (event) => {
+      if (this.socket !== socket) {
+        return;
+      }
+      try {
+        const message = JSON.parse(event.data) as WebSocketMessage;
+        this.handlers.onMessage(message);
+      } catch (error) {
+        this.notifyError(`Invalid backend WebSocket payload: ${error instanceof Error ? error.message : String(error)}`);
+      }
     };
-    this.socket.onclose = () => {
+    socket.onclose = () => {
+      if (this.socket !== socket) {
+        return;
+      }
+      this.socket = null;
       setWebSocketConnected(false);
       this.handlers.onConnectionStatus("disconnected");
       if (!this.stopped) {
-        this.reconnectTimer = window.setTimeout(() => this.open(), 1000);
+        const delayMs = Math.min(5000, 1000 * Math.pow(2, this.reconnectAttempt));
+        this.reconnectAttempt += 1;
+        this.reconnectTimer = window.setTimeout(() => this.open(), delayMs);
       }
     };
-    this.socket.onerror = () => {
+    socket.onerror = () => {
+      if (this.socket !== socket) {
+        return;
+      }
       this.notifyError(`Backend WebSocket unreachable at ${url}/ws`);
-      this.socket?.close();
+      socket.close();
     };
   }
 

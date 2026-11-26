@@ -12,29 +12,57 @@ export function StatusBar({ snapshot, socketState }: Props): JSX.Element {
   const connection = snapshot?.connection;
   const frame = snapshot?.frame;
   const error = connection?.error;
-  const appliedMode = appliedMeasurementMode(snapshot);
+  const deviceState = snapshot?.measurement?.deviceState ?? snapshot?.configAuthority?.state ?? "";
+  const isNoActiveMode = snapshot?.configAuthority?.mode === "NONE" || deviceState === "SAFE" || deviceState === "UNINITIALISED";
+  const appliedMode = isNoActiveMode
+    ? "NONE"
+    : snapshot?.configAuthority?.mode === "MIXED" || frame?.layout === "MIXED"
+      ? "MIXED"
+      : appliedMeasurementMode(snapshot);
   const pendingMode = pendingMeasurementMode(snapshot);
   const adsUnconfirmed = isAdsIdentityUnconfirmed(snapshot);
   const battery = batteryStatus(snapshot);
+  const configRevision = snapshot?.configAuthority?.revision ?? frame?.configRevision ?? null;
+  const sourceTransport = snapshot?.matrix?.sourceTransport;
+  const activeMode = connection?.mode ?? "serial";
+  const connState = (connection?.state ?? "disconnected").toLowerCase();
+  const staleSource = Boolean(frame?.valid && sourceTransport && sourceTransport !== activeMode && sourceTransport !== "legacy");
+  const resyncRequired = Boolean(snapshot?.measurement?.resyncRequired);
+  const adsFaultCount = snapshot?.adsFaults?.length ?? 0;
   return (
     <header className="statusBar">
       <div className="brand">SensorArray</div>
       <div className="statusItems">
         <span className="statusItem">
-          <RadioTower size={16} /> Transport: {connection?.mode ?? "serial"} / {connection?.state ?? "disconnected"}
+          <RadioTower size={16} /> Transport: {activeMode} / {connection?.state ?? "disconnected"}
         </span>
         <span className="statusItem">{connection?.deviceLabel || "No device"}</span>
-        {(snapshot?.transport?.reconnectAttempt ?? 0) > 0 ? (
+        {(snapshot?.transport?.reconnectAttempt ?? 0) > 0 && !["connected", "streaming"].includes(connState) ? (
           <span className="statusWarning">
             reconnect {snapshot?.transport?.reconnectAttempt} · {(snapshot?.transport?.reconnectBackoff ?? 0).toFixed(1)}s
           </span>
         ) : null}
         <span className="statusItem">boot {snapshot?.device?.bootId ?? "-"}</span>
+        {typeof configRevision === "number" && configRevision > 0 ? (
+          <span className="statusItem">rev {configRevision}</span>
+        ) : null}
         <span className="statusItem">
           <Activity size={16} /> Measurement: {appliedMode}
           {pendingMode ? ` \u2192 ${pendingMode} (${snapshot?.measurement.transitionState ?? "requested"})` : ""}
         </span>
         <span className="statusItem">seq {frame?.seq ?? "-"}</span>
+        {staleSource ? (
+          <span className="statusWarning">frame source: {sourceTransport} (stale for {activeMode})</span>
+        ) : null}
+        {deviceState === "DEGRADED" || deviceState === "FAULT" || deviceState === "SAFE" ? (
+          <span className="statusWarning">device {deviceState}</span>
+        ) : null}
+        {resyncRequired && connState !== "disconnected" ? (
+          <span className="statusWarning">resync required</span>
+        ) : null}
+        {adsFaultCount > 0 ? (
+          <span className="statusWarning">ADSFAULT ({adsFaultCount})</span>
+        ) : null}
         {rateItems(snapshot).map((item) => (
           <span key={item.label} className="statusItem">
             {item.label} {item.value.toFixed(1)} fps

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 
 import numpy as np
 
 from sensorarray_app.domain.baseline import BaselineSession
+from sensorarray_app.domain.config_identity import FirmwareConfigIdentity
 from sensorarray_app.domain.models import (
     CapacitanceFrame,
     DisplayMode,
@@ -12,6 +14,9 @@ from sensorarray_app.domain.models import (
     MixedMeasurementFrame,
     RailTelemetry,
 )
+
+MAX_STAGED_FRAMES = 16
+STAGED_FRAME_TTL_S = 2.0
 
 
 def _baseline_invalid_reason(reasons: list[str]) -> str:
@@ -27,7 +32,7 @@ def _baseline_invalid_reason(reasons: list[str]) -> str:
 
 
 class RuntimeBaselineAndFramesMixin:
-    """Handles measurement frame ingestion, offline replay boundary, and baseline sessions."""
+    """Handles frame gating, bounded ahead-of-authority staging, and baseline sessions."""
 
     def capture_baseline(self) -> None:
         snap = self.matrixStore.snapshot()
@@ -87,17 +92,20 @@ class RuntimeBaselineAndFramesMixin:
 
     def _handle_capacitance_frame(self, event: CapacitanceFrame) -> None:
         if self.matrixStore.add_capacitance(event):
+            self._consecutiveGateRejects = 0
             self._record_frame_stats(event)
             self._record_scientific_frame(event)
             if self._baseline_session is not None:
                 self._baseline_session.add_frame(event)
-        else:
-            self._frame_drop_log("CAP", event.seq, event.generation, event.requestId)
+            return
+        self._handle_rejected_scientific_frame(event, "CAP", event.seq, event.generation, event.requestId)
 
     def _handle_modern_measurement_frame(self, event: MeasurementFrame) -> None:
         first_session_measurement = self.matrixStore.snapshot().seq is None
         if (
-            self.commands.pendingMode is None
+            self.commands.currentAuthority is None
+            and event.identity is None
+            and self.commands.pendingMode is None
             and self.commands.pendingRowModes is None
             and self.commands.transitionState == "applied"
             and self.commands.rowModeTransitionState == "applied"
@@ -116,6 +124,7 @@ class RuntimeBaselineAndFramesMixin:
                 self.invalidate_baseline("measurement mode changed")
                 self._measurement_mode_visual_reset()
         if self.matrixStore.add_measurement(event):
+            self._consecutiveGateRejects = 0
             self._record_frame_stats(event)
             rail_span_uv = (
                 int(event.avddUv) - int(event.avssUv)
@@ -136,11 +145,13 @@ class RuntimeBaselineAndFramesMixin:
                     avddUv=int(event.avddUv),
                     avssUv=int(event.avssUv),
                     bootId=event.bootId,
+                    firmwareSession=event.identity.session if event.identity else "",
+                    ownerToken=event.ownerToken,
                 )
             )
             self._record_scientific_frame(event)
-        else:
-            self._frame_drop_log(event.mode, event.seq, event.generation, event.requestId)
+            return
+        self._handle_rejected_scientific_frame(event, event.mode, event.seq, event.generation, event.requestId)
 
     def _handle_mixed_frame(self, event: MixedMeasurementFrame) -> None:
         configured_profile = list(self.commands.appliedRowModes)
@@ -148,7 +159,9 @@ class RuntimeBaselineAndFramesMixin:
         configured_profile_tuple = tuple(configured_profile)
         first_session_measurement = self.matrixStore.snapshot().seq is None
         if (
-            self.commands.pendingRowModes is None
+            self.commands.currentAuthority is None
+            and event.identity is None
+            and self.commands.pendingRowModes is None
             and self.commands.pendingMode is None
             and self.commands.rowModeTransitionState == "applied"
             and self.commands.transitionState == "applied"
@@ -173,13 +186,67 @@ class RuntimeBaselineAndFramesMixin:
                     event.profileRequestId,
                     event.seq,
                 )
-        if self.matrixStore.add_mixed(event):
+        rail = self.telemetry.railTelemetry
+        if self.matrixStore.add_mixed(event, rail=rail):
+            self._consecutiveGateRejects = 0
             self._record_frame_stats(event)
             self._record_scientific_frame(event)
             if self._baseline_session is not None:
                 self._add_mixed_baseline_frame(event)
-        else:
-            self._frame_drop_log("MIXED", event.seq, event.profileGeneration, event.profileRequestId)
+            return
+        self._handle_rejected_scientific_frame(event, "MIXED", event.seq, event.profileGeneration, event.profileRequestId)
+
+    def _handle_rejected_scientific_frame(
+        self,
+        event: CapacitanceFrame | MeasurementFrame | MixedMeasurementFrame,
+        mode: str,
+        seq: int,
+        generation: int | None,
+        request_id: int | None,
+    ) -> None:
+        reason = getattr(self.matrixStore, "lastGateReason", "")
+        if reason == "ahead_of_authority" and event.identity is not None:
+            self._stage_early_frame(event)
+            self.synchronizer.request_resync("ahead_of_authority")
+        elif reason not in {"", "identity_mismatch"}:
+            self._consecutiveGateRejects += 1
+            if self._consecutiveGateRejects >= 3:
+                self.synchronizer.request_resync("sustained_gate_reject")
+        self._frame_drop_log(mode, seq, generation, request_id, reason=reason)
+
+    def _stage_early_frame(self, event: CapacitanceFrame | MeasurementFrame | MixedMeasurementFrame) -> None:
+        now_mono = time.monotonic()
+        self._expire_staged_frames(now_mono)
+        if len(self._stagedFrames) >= MAX_STAGED_FRAMES:
+            self._stagedFrames.pop(0)
+        self._stagedFrames.append((now_mono, event))
+
+    def _expire_staged_frames(self, now_mono: float | None = None) -> None:
+        if not self._stagedFrames:
+            return
+        cutoff = (time.monotonic() if now_mono is None else float(now_mono)) - STAGED_FRAME_TTL_S
+        self._stagedFrames = [(ts, frame) for ts, frame in self._stagedFrames if ts >= cutoff]
+
+    def _drain_staged_frames(self, authority: FirmwareConfigIdentity) -> None:
+        if not self._stagedFrames:
+            return
+        self._expire_staged_frames()
+        remaining: list[tuple[float, Any]] = []
+        matched: list[Any] = []
+        for ts, frame in self._stagedFrames:
+            identity = getattr(frame, "identity", None)
+            if identity is not None and identity.session == authority.sessionId and identity.revision == authority.revision:
+                matched.append(frame)
+            elif identity is not None and identity.session == authority.sessionId and identity.revision > authority.revision:
+                remaining.append((ts, frame))
+        self._stagedFrames = remaining
+        for frame in sorted(matched, key=lambda item: int(item.seq)):
+            if isinstance(frame, CapacitanceFrame):
+                self._handle_capacitance_frame(frame)
+            elif isinstance(frame, MeasurementFrame):
+                self._handle_modern_measurement_frame(frame)
+            elif isinstance(frame, MixedMeasurementFrame):
+                self._handle_mixed_frame(frame)
 
     def _establish_replay_frame_boundary(
         self,
@@ -297,11 +364,20 @@ class RuntimeBaselineAndFramesMixin:
                     session._samples[cell_index].append(value)
         return True
 
-    def _frame_drop_log(self, mode: str, seq: int, generation: int | None, request_id: int | None) -> None:
+    def _frame_drop_log(
+        self,
+        mode: str,
+        seq: int,
+        generation: int | None,
+        request_id: int | None,
+        *,
+        reason: str = "",
+    ) -> None:
+        detail = f",reason={reason}" if reason else ""
         self._host_log(
             "FRAME_DROP",
             "warning",
-            f"Dropped stale/wrong-mode frame mode={mode},seq={seq},gen={generation},rid={request_id}",
+            f"Dropped stale/wrong-mode frame mode={mode},seq={seq},gen={generation},rid={request_id}{detail}",
         )
 
     def _complete_baseline_if_due(self) -> None:

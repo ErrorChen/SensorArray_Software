@@ -74,4 +74,43 @@ describe("StatusBar telemetry availability", () => {
     expect(html).toContain("Battery 4.092 V (last known \u00B7 connection_stale)");
     expect(html).not.toContain("Battery 4.092 V (fresh)");
   });
+
+  it("hides stale reconnect warning while streaming and surfaces SAFE NONE state", () => {
+    const snapshot = createBackendSnapshot();
+    snapshot.connection.state = "streaming";
+    snapshot.transport = {
+      source: "ble",
+      state: "STREAMING",
+      connectionGeneration: 1,
+      sessionGeneration: 1,
+      reconnectAttempt: 1,
+      reconnectBackoff: 0,
+      deviceIdentity: null,
+      deviceLabel: "80:B5:4E:CD:D9:AE",
+      error: ""
+    };
+    let html = renderToStaticMarkup(createElement(StatusBar, { snapshot, socketState: "connected" }));
+    expect(html).not.toContain("reconnect 1");
+
+    snapshot.connection.state = "reconnecting";
+    html = renderToStaticMarkup(createElement(StatusBar, { snapshot, socketState: "connected" }));
+    expect(html).toContain("reconnect 1");
+
+    snapshot.connection.state = "streaming";
+    snapshot.measurement.deviceState = "SAFE";
+    snapshot.configAuthority = {
+      known: true,
+      sessionId: "1122334455667788",
+      bootId: 2,
+      revision: 3,
+      appliedFrameBoundary: 15,
+      state: "SAFE",
+      mode: "NONE",
+      rows: 8,
+      profile: Array.from({ length: 8 }, () => "CAP")
+    };
+    html = renderToStaticMarkup(createElement(StatusBar, { snapshot, socketState: "connected" }));
+    expect(html).toContain("Measurement: NONE");
+    expect(html).toContain("device SAFE");
+  });
 });

@@ -34,6 +34,10 @@ export function RowModeProfileControl({ client, snapshot, setupProfile, onSetupP
       view.pendingModes !== null ||
       view.transitionState === "error" ||
       view.transitionState === "timeout" ||
+      view.transitionState === "outcome_unknown" ||
+      view.transitionState === "resync_required" ||
+      view.transitionState === "resync_confirmed" ||
+      view.transitionState === "not_sent" ||
       profilesEqual(view.appliedModes, draftModes)
     ) {
       setSubmitting(false);

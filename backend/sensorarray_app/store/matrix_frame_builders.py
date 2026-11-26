@@ -6,7 +6,8 @@ from typing import Any
 import numpy as np
 
 from sensorarray_app.domain.capacitance import expand_rows_to_matrix
-from sensorarray_app.domain.models import CapacitanceFrame, MeasurementFrame, MixedMeasurementFrame
+from sensorarray_app.domain.config_identity import FirmwareConfigIdentity, FrameIdentity
+from sensorarray_app.domain.models import CapacitanceFrame, MeasurementFrame, MixedMeasurementFrame, RailTelemetry
 from sensorarray_app.store.history_store import MatrixHistoryStore
 from sensorarray_app.store.matrix_snapshot import (
     MODE_PRESENTATION,
@@ -31,6 +32,32 @@ class PreparedMatrixCommit:
     error_codes64: np.ndarray
     pga64: np.ndarray
     frame: Any
+
+
+def _identity_snapshot_fields(
+    frame_identity: FrameIdentity | None,
+    authority: FirmwareConfigIdentity | None,
+    *,
+    owner_token: str = "",
+) -> dict[str, Any]:
+    return {
+        "firmwareSession": (frame_identity.session if frame_identity else (authority.sessionId if authority else "")),
+        "configRevision": (frame_identity.revision if frame_identity else (authority.revision if authority else None)),
+        "boundarySeq": (authority.appliedFrameBoundary if authority else None),
+        "modeGeneration": (
+            frame_identity.modeGeneration if frame_identity else (authority.modeGeneration if authority else None)
+        ),
+        "modeRequestId": (
+            frame_identity.modeRequestId if frame_identity else (authority.modeRequestId if authority else None)
+        ),
+        "rowsGeneration": (
+            frame_identity.rowsGeneration if frame_identity else (authority.rowsGeneration if authority else None)
+        ),
+        "rowsRequestId": (
+            frame_identity.rowsRequestId if frame_identity else (authority.rowsRequestId if authority else None)
+        ),
+        "ownerToken": owner_token,
+    }
 
 
 def make_homogeneous_snapshot(
@@ -63,11 +90,22 @@ def make_homogeneous_snapshot(
     acquisition_masks_known: bool = False,
     connection_generation: int = 0,
     boot_id: int | None = None,
+    firmware_session: str = "",
+    config_revision: int | None = None,
+    boundary_seq: int | None = None,
+    mode_generation: int | None = None,
+    mode_request_id: int | None = None,
+    rows_generation: int | None = None,
+    rows_request_id: int | None = None,
+    owner_token: str = "",
 ) -> MatrixSnapshot:
     normalized = _normalize_mode(mode)
     quantity, unit, scale, format_name = MODE_PRESENTATION[normalized]
     error_flat = np.asarray(explicit_error, dtype=bool).reshape(64) if explicit_error is not None else error_codes >= 0
     pga_flat = np.asarray(pga, dtype=np.int16).reshape(64)
+    valid_flat = np.asarray(valid, dtype=bool).reshape(64)
+    acquired_flat = np.asarray(acquired, dtype=bool).reshape(64) if acquired is not None else np.ones(64, dtype=bool)
+    pga_bypass_flat = (pga_flat == 0) & valid_flat & (acquired_flat if acquisition_masks_known else True)
     return MatrixSnapshot(
         revision=0,
         mode=normalized,
@@ -80,13 +118,13 @@ def make_homogeneous_snapshot(
         rawPf=expand_rows_to_matrix(raw_pf, rows),
         correctedPf=expand_rows_to_matrix(values, rows) if normalized == "CAP" else np.full((8, 8), np.nan),
         rawFixed=expand_rows_to_matrix(raw_fixed, rows),
-        valid=_bool_matrix(valid, rows),
+        valid=_bool_matrix(valid_flat, rows),
         fresh=_bool_matrix(fresh, rows),
         error=_bool_matrix(error_flat, rows),
         errorCodes=_int_matrix(error_codes, rows, -1),
         errorReasons=_object_matrix(error_reasons, rows, ""),
         pga=_int_matrix(pga_flat, rows, -1),
-        pgaBypass=_bool_matrix(pga_flat == 0, rows),
+        pgaBypass=_bool_matrix(pga_bypass_flat, rows),
         unit=unit,
         scale=scale,
         format=format_name,
@@ -108,6 +146,14 @@ def make_homogeneous_snapshot(
         acquisitionMasksKnown=bool(acquisition_masks_known),
         connectionGeneration=int(connection_generation),
         bootId=boot_id,
+        firmwareSession=firmware_session,
+        configRevision=config_revision,
+        boundarySeq=boundary_seq,
+        modeGeneration=mode_generation,
+        modeRequestId=mode_request_id,
+        rowsGeneration=rows_generation,
+        rowsRequestId=rows_request_id,
+        ownerToken=owner_token,
     )
 
 
@@ -116,6 +162,8 @@ def prepare_capacitance_commit(
     row_modes: tuple[str, ...],
     profile_generation: int | None,
     profile_request_id: int | None,
+    *,
+    authority: FirmwareConfigIdentity | None = None,
 ) -> PreparedMatrixCommit:
     values64 = np.full(64, np.nan, dtype=np.float64)
     raw_pf64 = np.full(64, np.nan, dtype=np.float64)
@@ -143,6 +191,7 @@ def prepare_capacitance_commit(
     error_codes64[invalid_indices] = 20
     error_reasons64[invalid_indices] = "Invalid capacitance value"
     pga64 = np.full(64, -1, dtype=np.int16)
+    id_fields = _identity_snapshot_fields(frame.identity, authority, owner_token=frame.ownerToken)
     snapshot = make_homogeneous_snapshot(
         mode="CAP",
         rows=frame.rows,
@@ -172,13 +221,25 @@ def prepare_capacitance_commit(
             "acquisitionMasksKnown": frame.acquisitionMasksKnown,
         },
         row_modes=row_modes,
-        profile_generation=profile_generation,
-        profile_request_id=profile_request_id,
+        profile_generation=(
+            frame.identity.profileGeneration if frame.identity is not None else profile_generation
+        ),
+        profile_request_id=(
+            frame.identity.profileRequestId if frame.identity is not None else profile_request_id
+        ),
         expected=expected64,
         acquired=acquired64,
         acquisition_masks_known=frame.acquisitionMasksKnown,
         connection_generation=frame.connectionGeneration,
         boot_id=frame.bootId,
+        firmware_session=id_fields["firmwareSession"],
+        config_revision=id_fields["configRevision"],
+        boundary_seq=id_fields["boundarySeq"],
+        mode_generation=id_fields["modeGeneration"],
+        mode_request_id=id_fields["modeRequestId"],
+        rows_generation=id_fields["rowsGeneration"] if id_fields["rowsGeneration"] is not None else frame.generation,
+        rows_request_id=id_fields["rowsRequestId"] if id_fields["rowsRequestId"] is not None else frame.requestId,
+        owner_token=id_fields["ownerToken"],
     )
     return PreparedMatrixCommit(snapshot, values64, valid64, fresh64, raw_fixed64, error_codes64, pga64, frame)
 
@@ -188,6 +249,8 @@ def prepare_measurement_commit(
     row_modes: tuple[str, ...],
     profile_generation: int | None,
     profile_request_id: int | None,
+    *,
+    authority: FirmwareConfigIdentity | None = None,
 ) -> PreparedMatrixCommit:
     cells = int(frame.cells)
     values64 = np.full(64, np.nan, dtype=np.float64)
@@ -236,6 +299,7 @@ def prepare_measurement_commit(
         "spiErrorCount": frame.spiErrorCount,
         "badCellCount": frame.badCellCount,
     }
+    id_fields = _identity_snapshot_fields(frame.identity, authority, owner_token=frame.ownerToken)
     snapshot = make_homogeneous_snapshot(
         mode=frame.mode,
         rows=frame.rows,
@@ -257,14 +321,26 @@ def prepare_measurement_commit(
         raw_trailer=frame.rawTrailer,
         diagnostics=diagnostics,
         row_modes=row_modes,
-        profile_generation=profile_generation,
-        profile_request_id=profile_request_id,
+        profile_generation=(
+            frame.identity.profileGeneration if frame.identity is not None else profile_generation
+        ),
+        profile_request_id=(
+            frame.identity.profileRequestId if frame.identity is not None else profile_request_id
+        ),
         explicit_error=error_mask64,
         expected=expected64,
         acquired=acquired64,
         acquisition_masks_known=frame.acquisitionMasksKnown,
         connection_generation=frame.connectionGeneration,
         boot_id=frame.bootId,
+        firmware_session=id_fields["firmwareSession"],
+        config_revision=id_fields["configRevision"],
+        boundary_seq=id_fields["boundarySeq"],
+        mode_generation=id_fields["modeGeneration"] if id_fields["modeGeneration"] is not None else frame.generation,
+        mode_request_id=id_fields["modeRequestId"] if id_fields["modeRequestId"] is not None else frame.requestId,
+        rows_generation=id_fields["rowsGeneration"],
+        rows_request_id=id_fields["rowsRequestId"],
+        owner_token=id_fields["ownerToken"],
     )
     return PreparedMatrixCommit(snapshot, values64, valid64, fresh64, raw_fixed64, error_codes64, pga64, frame)
 
@@ -272,6 +348,8 @@ def prepare_measurement_commit(
 def prepare_mixed_commit(
     frame: MixedMeasurementFrame,
     profile: tuple[str, ...],
+    *,
+    authority: FirmwareConfigIdentity | None = None,
 ) -> PreparedMatrixCommit:
     rows = int(frame.rows)
     values64 = np.full(64, np.nan, dtype=np.float64)
@@ -318,6 +396,8 @@ def prepare_mixed_commit(
         row_units[row_index] = str(row_frame.unit)
         row_scales[row_index] = int(row_frame.scale)
 
+    id_fields = _identity_snapshot_fields(frame.identity, authority, owner_token=frame.ownerToken)
+    pga_bypass64 = (pga64 == 0) & valid64 & acquired64
     snapshot = MatrixSnapshot(
         revision=0,
         mode="MIXED",
@@ -340,7 +420,7 @@ def prepare_mixed_commit(
         errorCodes=_int_matrix(error_codes64, rows, -1),
         errorReasons=_object_matrix(error_reasons64, rows, ""),
         pga=_int_matrix(pga64, rows, -1),
-        pgaBypass=_bool_matrix(pga64 == 0, rows),
+        pgaBypass=_bool_matrix(pga_bypass64, rows),
         unit="",
         scale=0,
         format="",
@@ -362,6 +442,14 @@ def prepare_mixed_commit(
         acquisitionMasksKnown=True,
         connectionGeneration=frame.connectionGeneration,
         bootId=frame.bootId,
+        firmwareSession=id_fields["firmwareSession"],
+        configRevision=id_fields["configRevision"],
+        boundarySeq=id_fields["boundarySeq"],
+        modeGeneration=id_fields["modeGeneration"],
+        modeRequestId=id_fields["modeRequestId"],
+        rowsGeneration=int(frame.rowsGeneration),
+        rowsRequestId=int(frame.rowsRequestId),
+        ownerToken=id_fields["ownerToken"],
     )
     return PreparedMatrixCommit(snapshot, values64, valid64, fresh64, raw_fixed64, error_codes64, pga64, frame)
 
@@ -376,7 +464,47 @@ def append_committed_frame_to_history(
     error_codes: np.ndarray,
     pga: np.ndarray,
     frame: Any,
+    *,
+    rail: RailTelemetry | None = None,
 ) -> None:
+    if isinstance(frame, MeasurementFrame):
+        rail_valid = bool(frame.railValid)
+        rail_fresh = bool(frame.railValid)
+        rail_age = int(frame.railAgeFrames)
+        avdd_uv: int | None = int(frame.avddUv)
+        avss_uv: int | None = int(frame.avssUv)
+        rail_span_uv: int | None = int(frame.avddUv) - int(frame.avssUv)
+        rail_source = "frame"
+        rail_reason = "ok" if frame.railValid else "rail_invalid"
+    elif isinstance(frame, MixedMeasurementFrame) and rail is not None:
+        if rail.bootId is None or snapshot.bootId is None or rail.bootId == snapshot.bootId:
+            rail_valid = bool(rail.valid) if rail.valid is not None else False
+            rail_fresh = bool(rail.fresh) if rail.fresh is not None else False
+            rail_age = rail.age
+            avdd_uv = rail.avddUv
+            avss_uv = rail.avssUv
+            rail_span_uv = rail.spanUv
+            rail_source = rail.source
+            rail_reason = rail.reason
+        else:
+            rail_valid = False
+            rail_fresh = False
+            rail_age = None
+            avdd_uv = None
+            avss_uv = None
+            rail_span_uv = None
+            rail_source = ""
+            rail_reason = ""
+    else:
+        rail_valid = False
+        rail_fresh = False
+        rail_age = None
+        avdd_uv = None
+        avss_uv = None
+        rail_span_uv = None
+        rail_source = ""
+        rail_reason = ""
+
     history.append(
         snapshot.seq or 0,
         (snapshot.timestampUs or 0) / 1_000_000.0,
@@ -414,17 +542,25 @@ def append_committed_frame_to_history(
             if isinstance(frame, MixedMeasurementFrame)
             else int(frame.generation)
             if isinstance(frame, CapacitanceFrame)
-            else None
+            else snapshot.rowsGeneration
         ),
         rows_request_id=(
             int(frame.rowsRequestId)
             if isinstance(frame, MixedMeasurementFrame)
             else int(frame.requestId)
             if isinstance(frame, CapacitanceFrame)
-            else None
+            else snapshot.rowsRequestId
         ),
-        mode_generation=int(frame.generation) if isinstance(frame, MeasurementFrame) else None,
-        mode_request_id=int(frame.requestId) if isinstance(frame, MeasurementFrame) else None,
+        mode_generation=(
+            int(frame.generation)
+            if isinstance(frame, MeasurementFrame)
+            else snapshot.modeGeneration
+        ),
+        mode_request_id=(
+            int(frame.requestId)
+            if isinstance(frame, MeasurementFrame)
+            else snapshot.modeRequestId
+        ),
         profile_generation=(
             int(frame.profileGeneration)
             if isinstance(frame, MixedMeasurementFrame)
@@ -436,12 +572,17 @@ def append_committed_frame_to_history(
             else snapshot.profileRequestId
         ),
         wire_profile=frame.wireProfile if isinstance(frame, MixedMeasurementFrame) else None,
-        rail_valid=bool(frame.railValid) if isinstance(frame, MeasurementFrame) else False,
-        rail_fresh=bool(frame.railValid) if isinstance(frame, MeasurementFrame) else False,
-        rail_age=int(frame.railAgeFrames) if isinstance(frame, MeasurementFrame) else None,
-        avdd_uv=int(frame.avddUv) if isinstance(frame, MeasurementFrame) else None,
-        avss_uv=int(frame.avssUv) if isinstance(frame, MeasurementFrame) else None,
-        rail_span_uv=(int(frame.avddUv) - int(frame.avssUv)) if isinstance(frame, MeasurementFrame) else None,
-        rail_source="frame" if isinstance(frame, MeasurementFrame) else "",
-        rail_reason=("ok" if frame.railValid else "rail_invalid") if isinstance(frame, MeasurementFrame) else "",
+        rail_valid=rail_valid,
+        rail_fresh=rail_fresh,
+        rail_age=rail_age,
+        avdd_uv=avdd_uv,
+        avss_uv=avss_uv,
+        rail_span_uv=rail_span_uv,
+        rail_boot_id=snapshot.bootId if isinstance(frame, MeasurementFrame) else (rail.bootId if rail is not None else None),
+        rail_source=rail_source,
+        rail_reason=rail_reason,
+        firmware_session=snapshot.firmwareSession,
+        config_revision=snapshot.configRevision,
+        boundary_seq=snapshot.boundarySeq,
+        owner_token=snapshot.ownerToken,
     )

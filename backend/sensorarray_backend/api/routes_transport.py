@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from typing import Any
 
@@ -20,7 +21,7 @@ class ModeRequest(BaseModel):
 
 class SerialConnectRequest(BaseModel):
     port: str = Field(min_length=1)
-    baud: int = DEFAULT_SERIAL_BAUD
+    baud: int = Field(default=DEFAULT_SERIAL_BAUD, gt=0)
     autoReconnect: bool = True
 
 
@@ -69,6 +70,8 @@ def serial_connect(body: SerialConnectRequest, runtime: BackendRuntime = Depends
 
 @router.get("/ble/scan")
 async def ble_scan(timeout: float = 10.0, runtime: BackendRuntime = Depends(get_runtime)) -> dict[str, Any]:
+    if not math.isfinite(timeout) or timeout <= 0.0 or timeout > 60.0:
+        raise HTTPException(status_code=400, detail="BLE scan timeout must be finite and within (0, 60] seconds")
     started = time.perf_counter()
     try:
         devices = await asyncio.to_thread(runtime.scan_ble_once, timeout)

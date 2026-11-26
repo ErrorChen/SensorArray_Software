@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from sensorarray_app.domain.config_identity import normalize_firmware_session_id
 from sensorarray_app.domain.models import (
     CommandAccepted,
     CommandApplied,
@@ -40,6 +41,22 @@ def decode_command_transaction_events(
     else:
         _decode_action_or_snapshot_tx(tag, fields, envelope, line, events)
     return events
+
+
+def _is_overflow_terminal(fields: dict[str, str]) -> bool:
+    state = (fields.get("state") or "").strip().lower()
+    reason = (fields.get("reason") or "").strip().lower()
+    return state == "outcome_query_required" or reason == "terminal_too_long"
+
+
+def _rerr_command_type(fields: dict[str, str]) -> str:
+    deferred = (fields.get("cmd") or "").strip().upper()
+    if deferred in {"RECOVER", "RESTART", "ROWS"}:
+        return deferred.lower()
+    reason = (fields.get("reason") or "").strip().lower()
+    if _is_overflow_terminal(fields) or "rows" in fields or reason in {"invalid_rows", "unchanged"}:
+        return "rows"
+    return "rail"
 
 
 def _decode_rows_or_deferred_tx(
@@ -158,8 +175,19 @@ def _decode_rows_or_deferred_tx(
         )
         events.append(_transaction(commandType, "accepted", fields, envelope, line, requestedValue=requestedValue))
     elif tag == "RERR":
-        deferredCommand = (fields.get("cmd") or "").strip().upper()
-        commandType = deferredCommand.lower() if deferredCommand in {"RECOVER", "RESTART"} else "rail"
+        commandType = _rerr_command_type(fields)
+        if _is_overflow_terminal(fields):
+            events.append(
+                _transaction(
+                    "rows" if commandType == "rail" else commandType,
+                    "outcome_query_required",
+                    fields,
+                    envelope,
+                    line,
+                    error=fields.get("reason") or "terminal_too_long",
+                )
+            )
+            return
         events.append(
             _transaction(
                 commandType,
@@ -231,6 +259,20 @@ def _decode_mode_or_profile_tx(
             )
         )
     elif tag == "MERR":
+        if _is_overflow_terminal(fields):
+            events.append(
+                _transaction(
+                    "mode",
+                    "outcome_query_required",
+                    fields,
+                    envelope,
+                    line,
+                    oldValue=fields.get("old"),
+                    requestedValue=fields.get("new"),
+                    error=fields.get("reason") or "terminal_too_long",
+                )
+            )
+            return
         events.append(
             _transaction(
                 "mode",
@@ -275,6 +317,20 @@ def _decode_mode_or_profile_tx(
                 )
             )
     elif tag == "RMERR":
+        if _is_overflow_terminal(fields):
+            events.append(
+                _transaction(
+                    "row_modes",
+                    "outcome_query_required",
+                    fields,
+                    envelope,
+                    line,
+                    oldValue=_row_profile(fields.get("old")),
+                    requestedValue=_row_profile(fields.get("new") or fields.get("profile") or fields.get("requested")),
+                    error=fields.get("reason") or "terminal_too_long",
+                )
+            )
+            return
         events.append(
             _transaction(
                 "row_modes",
@@ -345,6 +401,36 @@ def _decode_action_or_snapshot_tx(
                 appliedValue=(fields.get("v") or "UNKNOWN").upper(),
             )
         )
+    elif tag == "CAPS2":
+        caps_items = tuple(item for item in fields.get("caps", "").split("/") if item)
+        events.append(_transaction("caps2", "snapshot", fields, envelope, line, appliedValue=caps_items))
+    elif tag == "WIFIREQ":
+        events.append(
+            _transaction(
+                "wifi",
+                "accepted",
+                fields,
+                envelope,
+                line,
+                requestedValue=dict(fields),
+            )
+        )
+    elif tag == "WTERM":
+        outcome = (fields.get("state") or fields.get("outcome") or "").strip().lower()
+        phase = "applied" if outcome in {"applied", "ok", "complete", "completed"} else "rejected"
+        events.append(
+            _transaction(
+                "wifi",
+                phase,
+                fields,
+                envelope,
+                line,
+                appliedValue=dict(fields) if phase == "applied" else None,
+                error=None if phase == "applied" else _transaction_error(fields),
+            )
+        )
+    elif tag == "WIFI":
+        events.append(_transaction("wifi", "snapshot", fields, envelope, line, appliedValue=dict(fields)))
     elif tag == "MODE":
         events.append(_transaction("device_state", "snapshot", fields, envelope, line, appliedValue=dict(fields)))
     elif tag == "ROWS":
@@ -439,6 +525,10 @@ def _transaction(
     state: str | None = None,
     error: str | None = None,
 ) -> CommandTransactionEvent:
+    try:
+        firmware_session = normalize_firmware_session_id(fields.get("session"))
+    except ValueError:
+        firmware_session = ""
     return CommandTransactionEvent(
         commandType=commandType,
         phase=phase,
@@ -458,6 +548,13 @@ def _transaction(
         rawFields=dict(fields),
         sessionGeneration=envelope.sessionGeneration,
         rawText=line,
+        firmwareSession=firmware_session,
+        bootId=_optional_int(fields.get("bootId")),
+        configRevision=_optional_int(fields.get("rev")),
+        boundarySeq=_optional_int(fields.get("boundary")),
+        identityKnown=_optional_bool(fields.get("identityKnown")),
+        connectionGeneration=envelope.connectionGeneration,
+        ownerToken=envelope.ownerToken,
     )
 
 
@@ -481,6 +578,8 @@ def _command_type(command: str) -> str:
         "ROWS": "rows",
         "ROWLIMIT": "rows",
         "SCANROWS": "rows",
+        "CONFIG": "config",
+        "CONFIG?": "config",
         "RAILCFG": "rail",
         "ADSCHK": "ads_check",
         "ADS?": "ads_identity",
@@ -492,6 +591,7 @@ def _command_type(command: str) -> str:
         "RECOVER": "recover",
         "RESTART": "restart",
         "CAL": "calibration",
+        "WIFI": "wifi",
     }.get(normalized, normalized.lower())
 
 

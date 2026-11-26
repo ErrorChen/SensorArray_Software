@@ -100,6 +100,7 @@ def _append_wide_sheet(
     for frame_index, frame in enumerate(frames):
         values = _wide_values(frame, value_kind)
         valid = np.asarray(frame.valid, dtype=bool).reshape(64)
+        fresh = frame.fresh_values()
         row_modes = frame.row_mode_values()
         row: list[Any] = [
             SESSION_SCHEMA_VERSION,
@@ -113,10 +114,19 @@ def _append_wide_sheet(
             frame.seq,
             frame.rows,
             frame.mode,
+            frame.firmwareSession,
+            _blank_optional(frame.configRevision),
+            _blank_optional(frame.boundarySeq),
         ]
         for index, value in enumerate(values):
             row_index = index // 8
-            usable = row_index < frame.rows and row_modes[row_index] == mode and bool(valid[index])
+            usable = (
+                row_index < frame.rows
+                and row_modes[row_index] == mode
+                and bool(valid[index])
+                and bool(fresh[index])
+                and np.isfinite(value)
+            )
             row.append(_json_number(value) if usable else None)
         sheet.append(row)
 
@@ -179,13 +189,16 @@ def _load_xlsx(path: Path) -> list[SessionFrame]:
     except ImportError as exc:
         raise RuntimeError("openpyxl is required for XLSX import") from exc
     workbook = load_workbook(path, read_only=True, data_only=True)
-    if "frames" not in workbook.sheetnames:
-        raise ValueError("XLSX missing required sheet: frames")
-    rows = list(workbook["frames"].iter_rows(values_only=True))
-    if not rows:
-        raise ValueError("XLSX frames sheet is empty")
-    header = [str(value or "") for value in rows[0]]
-    return _rows_to_frames(dict(zip(header, row, strict=False)) for row in rows[1:])
+    try:
+        if "frames" not in workbook.sheetnames:
+            raise ValueError("XLSX missing required sheet: frames")
+        rows = list(workbook["frames"].iter_rows(values_only=True))
+        if not rows:
+            raise ValueError("XLSX frames sheet is empty")
+        header = [str(value or "") for value in rows[0]]
+        return _rows_to_frames(dict(zip(header, row, strict=False)) for row in rows[1:])
+    finally:
+        workbook.close()
 
 
 def _load_zip(path: Path) -> list[SessionFrame]:

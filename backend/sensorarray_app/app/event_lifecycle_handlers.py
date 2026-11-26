@@ -4,6 +4,11 @@ import time
 from dataclasses import asdict
 from typing import Any
 
+from sensorarray_app.domain.config_identity import (
+    AdsFaultEvent,
+    ConfigurationSnapshotEvent,
+    PreviewFrameEvent,
+)
 from sensorarray_app.domain.lifecycle import classify_reset_reason
 from sensorarray_app.domain.models import (
     BootInfo,
@@ -34,24 +39,53 @@ def _optional_nonnegative_int(value: Any) -> int | None:
 
 
 class RuntimeLifecycleEventMixin:
-    """Handles transport state epochs, boot/status telemetry, and command transactions."""
+    """Handles transport state epochs, CONFIG authority, boot/status telemetry, and commands."""
+
+    def _is_stale_transport_epoch(self, session_generation: int, owner_token: str = "") -> bool:
+        active_session = int(self.transport.status.get("sessionGeneration", 0) or 0)
+        if int(session_generation) != active_session:
+            return True
+        active_owner = str(self.transport.status.get("ownerToken") or "")
+        if active_owner and owner_token and owner_token != active_owner:
+            return True
+        return False
 
     def _handle_transport_state_event(self, item: TransportStateEvent) -> None:
+        if self._is_stale_transport_epoch(item.sessionGeneration, item.ownerToken):
+            self.staleEventsDropped += 1
+            self.stats.record_reject("stale_transport_state")
+            return
+
         if item.sessionGeneration != self.commands.sessionGeneration:
             self.registry.reset_connection()
             self.commands.reset_session(item.sessionGeneration)
             self._legacyRowsTransaction = None
+            self._stagedFrames.clear()
+            self._consecutiveGateRejects = 0
+            self.adsFaults.clear()
+            self.latestPreviewFrame = None
+            self.deviceInfo["performance"] = {}
+            self.deviceInfo["protocol"] = None
+            self.deviceInfo["build"] = None
+            self.deviceInfo["boot"] = None
+            self.deviceInfo["ready"] = None
+            self.deviceInfo["fdcIsolation"] = None
+            self.deviceInfo["usbStream"] = None
+            self.deviceInfo["calibration"] = None
             self.matrixStore.reset_session()
             if self.telemetry.deviceIdentity:
                 self.telemetry.mark_connection_stale()
             else:
                 self.telemetry.reset()
+
         state = str(item.state).upper()
         connection_generation = int(item.metadata.get("connectionGeneration", 0) or 0)
         if state in {"CONNECTED", "CONNECTION_RESET", "STREAMING"} and connection_generation != self._lastConnectionGeneration:
             previous_connection_generation = self._lastConnectionGeneration
             self.registry.reset_connection()
             self._legacyRowsTransaction = None
+            self._stagedFrames.clear()
+            self._consecutiveGateRejects = 0
             self.stats.begin_connection_epoch(
                 source=item.source,
                 boot_id=self.commands.bootId,
@@ -60,13 +94,16 @@ class RuntimeLifecycleEventMixin:
             )
             self._lastConnectionGeneration = connection_generation
             self.commands.begin_connection(connection_generation)
-            self.matrixStore.begin_connection(connection_generation)
+            self.matrixStore.begin_connection(connection_generation, owner_token=item.ownerToken)
         if state == "SERIAL_RX_OVERFLOW":
             self.registry.reset_connection()
             self.stats.record_reject("SERIAL_RX_OVERFLOW")
             self.stats.record_host_transport_drop()
-        if state in {"DISCONNECTED", "ERROR", "FAILED", "RECONNECTING", "RECONNECT_WAIT"}:
+            self.synchronizer.request_resync("serial_rx_overflow")
+        if state in {"DISCONNECTED", "ERROR", "FAILED", "RECONNECTING", "RECONNECT_WAIT", "UNSUPPORTED_BACKEND"}:
             self.telemetry.mark_connection_stale()
+            self.commands.cancel_pending_wait(state)
+            self._stagedFrames.clear()
             self.recorder.record_event(
                 "TRANSPORT_DISCONNECT" if state == "DISCONNECTED" else "TRANSPORT_GAP",
                 {
@@ -80,16 +117,24 @@ class RuntimeLifecycleEventMixin:
             self.synchronizer.stop()
         self.transport.apply_state_event(item)
         self._host_log("Transport", "info", f"{item.source} {item.state} {item.message}".strip())
-        if state == "STREAMING" and item.source in {"serial", "ble", "wifi"}:
-            self.synchronizer.start(item.source, item.sessionGeneration, connection_generation)
-            self.recorder.record_event(
-                "TRANSPORT_RECONNECT" if connection_generation > 1 else "TRANSPORT_CONNECT",
-                {
-                    "transport": item.source,
-                    "connectionGeneration": connection_generation,
-                    "bootId": self.commands.bootId,
-                },
-            )
+        if state in {"CONNECTED", "STREAMING"} and item.source in {"serial", "ble", "wifi"}:
+            bootstrap_epoch = (item.source, int(item.sessionGeneration), connection_generation, item.ownerToken)
+            if self._lastBootstrapEpoch != bootstrap_epoch:
+                self._lastBootstrapEpoch = bootstrap_epoch
+                self.synchronizer.start(
+                    item.source,
+                    item.sessionGeneration,
+                    connection_generation,
+                    owner_token=item.ownerToken,
+                )
+                self.recorder.record_event(
+                    "TRANSPORT_RECONNECT" if connection_generation > 1 else "TRANSPORT_CONNECT",
+                    {
+                        "transport": item.source,
+                        "connectionGeneration": connection_generation,
+                        "bootId": self.commands.bootId,
+                    },
+                )
 
     def _handle_boot_event(self, event: BootInfo) -> None:
         was_expected_restart = bool(self.commands.expectedRestart)
@@ -135,7 +180,10 @@ class RuntimeLifecycleEventMixin:
             self.deviceInfo["fdcIsolation"] = None
             self.deviceInfo["usbStream"] = None
             self.deviceInfo["calibration"] = None
+            self._stagedFrames.clear()
+            self._consecutiveGateRejects = 0
             self.matrixStore.observe_device_reboot(event.bootId)
+            self.synchronizer.request_resync("unexpected_reboot")
         else:
             self.matrixStore.observe_boot_identity(event.bootId)
         if hasattr(self.telemetry, "observe_boot"):
@@ -210,6 +258,7 @@ class RuntimeLifecycleEventMixin:
             return True
         if isinstance(event, ProtocolInfo):
             self.deviceInfo["protocol"] = asdict(event)
+            self.registry.set_require_identity(bool(event.supportsConfigIdentity))
             return True
         if isinstance(event, BuildInfo):
             self.deviceInfo["build"] = asdict(event)
@@ -249,7 +298,43 @@ class RuntimeLifecycleEventMixin:
                 )
                 self.transport.request_expected_restart_reconnect()
             return True
+        if isinstance(event, ConfigurationSnapshotEvent):
+            self._handle_configuration_snapshot_event(event)
+            return True
+        if isinstance(event, PreviewFrameEvent):
+            self.latestPreviewFrame = asdict(event)
+            return True
+        if isinstance(event, AdsFaultEvent):
+            self.adsFaults.append(asdict(event))
+            self.recorder.record_event(event.kind, asdict(event))
+            if event.kind == "ADSFAULT":
+                self.synchronizer.request_resync("ads_fault")
+            return True
         return False
+
+    def _handle_configuration_snapshot_event(self, event: ConfigurationSnapshotEvent) -> None:
+        outcome = self.commands.apply_config_snapshot(event)
+        if not outcome.get("installed"):
+            return
+        authority = outcome["authority"]
+        self.matrixStore.install_authority(authority, owner_token=event.ownerToken)
+        self._consecutiveGateRejects = 0
+        if outcome.get("modeChanged"):
+            self.invalidate_baseline("CONFIG authority mode changed")
+            self._measurement_mode_visual_reset()
+        self.recorder.record_event(
+            "CONFIG_APPLIED",
+            {
+                "session": authority.sessionId,
+                "bootId": authority.bootId,
+                "rev": authority.revision,
+                "boundary": authority.appliedFrameBoundary,
+                "mode": authority.mode,
+                "rows": authority.rows,
+            },
+        )
+        self._drain_staged_frames(authority)
+        self._after_configuration_event(event)
 
     def _handle_command_event(self, event: CommandAccepted | CommandApplied | CommandTransactionEvent) -> None:
         if isinstance(event, CommandAccepted):
@@ -267,6 +352,7 @@ class RuntimeLifecycleEventMixin:
                 and self.commands.pendingRows is None
             )
             if rows_applied:
+                self.commands.invalidate_authority("rows_applied")
                 self.matrixStore.apply_rows(
                     self.commands.activeRows,
                     event.generation,
@@ -278,6 +364,8 @@ class RuntimeLifecycleEventMixin:
                     "ROWS_APPLIED",
                     {"rows": self.commands.activeRows, "generation": event.generation, "requestId": event.commandId},
                 )
+                if self.synchronizer.protocol is not None and self.synchronizer.protocol.supportsConfigQuery:
+                    self.synchronizer.request_resync("rows_applied")
             self._after_configuration_event(event)
             self._legacyRowsTransaction = ("applied", event.rawText, int(event.sessionGeneration))
             return
@@ -287,6 +375,8 @@ class RuntimeLifecycleEventMixin:
             return
         previous_mode = self.commands.appliedMode
         result = self.commands.handle(event)
+        if result.get("needsConfigResync"):
+            self.synchronizer.request_resync(str(result.get("reason") or "outcome_query_required"))
         if self.commands.authoritativeStateKnown and self.matrixStore.resyncRequired:
             self.matrixStore.complete_resync(
                 mode=self.commands.appliedMode,
@@ -344,11 +434,19 @@ class RuntimeLifecycleEventMixin:
             except Exception as exc:
                 self.commands.transitionState = "error"
                 self.commands.modeError = str(exc)
+        if (
+            result.get("refreshConfigAuthority")
+            and self.synchronizer.protocol is not None
+            and self.synchronizer.protocol.supportsConfigQuery
+        ):
+            self.synchronizer.request_resync("config_terminal_update")
         self._after_configuration_event(event)
 
     def _handle_log_or_parser_error(self, event: LogRecord | ParserErrorEvent) -> None:
         if isinstance(event, LogRecord):
             self.rawLogs.add(event)
+            if event.tag == "MFAULT":
+                self.synchronizer.request_resync("mfault")
             if event.tag == "WIRE_INTERLEAVE":
                 self.stats.record_wire_interleave_recovery(
                     dropped_pending_frame=event.parsedFields.get("droppedPendingFrame") == "1"

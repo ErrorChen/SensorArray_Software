@@ -5,11 +5,12 @@ from typing import Any
 
 import numpy as np
 
-from sensorarray_app.domain.lifecycle import classify_reset_reason
-
 from sensorarray_app.constants import DETECTOR_LABELS, ROW_LABELS
 from sensorarray_app.domain.baseline import delta_percent
+from sensorarray_app.domain.lifecycle import classify_reset_reason
 from sensorarray_app.domain.models import DisplayMode
+from sensorarray_backend.core.json_sanitize import sanitize_json
+from sensorarray_backend.core.voltage_transform import transform_voltage_matrix
 from sensorarray_backend.core.websocket_metrics import websocket_metrics
 
 
@@ -20,9 +21,11 @@ def websocket_snapshot(runtime) -> dict[str, Any]:
 def snapshot_payload(runtime) -> dict[str, Any]:
     lock = getattr(runtime, "_lock", None)
     if lock is None:
-        return _snapshot_payload_unlocked(runtime)
-    with lock:
-        return _snapshot_payload_unlocked(runtime)
+        raw_payload = _snapshot_payload_unlocked(runtime)
+    else:
+        with lock:
+            raw_payload = _snapshot_payload_unlocked(runtime)
+    return sanitize_json(raw_payload)
 
 
 def _snapshot_payload_unlocked(runtime) -> dict[str, Any]:
@@ -51,14 +54,30 @@ def _snapshot_payload_unlocked(runtime) -> dict[str, Any]:
             "staleGenerationDrops": runtime.matrixStore.rejectedStaleGeneration,
             "wrongModeDrops": runtime.matrixStore.rejectedWrongMode,
             "preBoundaryDrops": runtime.matrixStore.rejectedBeforeBoundary,
+            "staleEventsDropped": int(getattr(runtime, "staleEventsDropped", 0)),
+            "earlyStagedFrames": len(getattr(runtime, "_stagedFrames", ())),
             "transport": transport_diagnostics,
+            "layers": {
+                "transport": transport_diagnostics,
+                "parser": {
+                    "frames": int(diagnostics.get("parserFrames", 0)),
+                    "rejects": int(diagnostics.get("parserRejects", 0)),
+                    "crcFailures": int(diagnostics.get("crcFailures", 0)),
+                },
+                "gate": {
+                    "staleGenerationDrops": runtime.matrixStore.rejectedStaleGeneration,
+                    "wrongModeDrops": runtime.matrixStore.rejectedWrongMode,
+                    "preBoundaryDrops": runtime.matrixStore.rejectedBeforeBoundary,
+                    "lastGateReason": getattr(runtime.matrixStore, "lastGateReason", ""),
+                },
+            },
         }
     )
     measurement = runtime.commands.measurement_snapshot()
     measurement["railTelemetry"] = rail_telemetry
     battery = runtime.telemetry.battery_snapshot(time.time())
     ads = _ads_snapshot(runtime)
-    rates = _rate_snapshot(runtime)
+    rates = _rate_snapshot(runtime, int(transport.get("sessionGeneration", 0) or 0))
     display_unit = (
         "%"
         if matrix.mode == "CAP" and runtime.ui.displayMode == DisplayMode.DELTA_PERCENT
@@ -74,6 +93,7 @@ def _snapshot_payload_unlocked(runtime) -> dict[str, Any]:
         "state": str(transport.get("state", "DISCONNECTED")).upper(),
         "connectionGeneration": int(transport.get("connectionGeneration", 0) or 0),
         "sessionGeneration": int(transport.get("sessionGeneration", 0) or 0),
+        "ownerToken": str(transport.get("ownerToken", "") or ""),
         "reconnectAttempt": int(transport.get("reconnectAttempt", 0) or 0),
         "reconnectBackoff": float(transport.get("reconnectBackoff", 0.0) or 0.0),
         "deviceIdentity": transport.get("deviceIdentity"),
@@ -86,12 +106,12 @@ def _snapshot_payload_unlocked(runtime) -> dict[str, Any]:
         "transport": transport_payload,
         "connection": {
             "transportMode": transport_mode,
-            # Compatibility alias for the 1.0 frontend and exported sessions.
             "mode": transport_mode,
             "state": str(transport.get("state", "DISCONNECTED")).lower(),
             "deviceLabel": transport.get("device", ""),
             "generation": int(transport.get("sessionGeneration", 0) or 0),
             "connectionGeneration": transport_payload["connectionGeneration"],
+            "ownerToken": transport_payload["ownerToken"],
             "reconnectAttempt": transport_payload["reconnectAttempt"],
             "reconnectBackoff": transport_payload["reconnectBackoff"],
             "deviceIdentity": transport_payload["deviceIdentity"],
@@ -102,10 +122,12 @@ def _snapshot_payload_unlocked(runtime) -> dict[str, Any]:
             **runtime.synchronizer.snapshot(),
             "preferenceApply": dict(getattr(runtime, "_preferenceApplyState", {})),
         },
+        "configAuthority": measurement.get("configAuthority"),
         "measurement": {"mode": measurement["appliedMode"], **measurement},
+        "adsFaults": list(getattr(runtime, "adsFaults", ())),
+        "previewFrame": getattr(runtime, "latestPreviewFrame", None),
         "frame": {
             "seq": matrix.seq,
-            # parserFps is host ingest rate, not firmware physical capture FPS.
             "fps": float(diagnostics.get("parserFps", 0.0)),
             "hostParserFps": float(diagnostics.get("parserFps", 0.0)),
             "rows": matrix.activeRows,
@@ -120,6 +142,14 @@ def _snapshot_payload_unlocked(runtime) -> dict[str, Any]:
             "profileRequestId": matrix.profileRequestId,
             "connectionGeneration": matrix.connectionGeneration,
             "bootId": matrix.bootId,
+            "firmwareSession": matrix.firmwareSession,
+            "configRevision": matrix.configRevision,
+            "boundarySeq": matrix.boundarySeq,
+            "modeGeneration": matrix.modeGeneration,
+            "modeRequestId": matrix.modeRequestId,
+            "rowsGeneration": matrix.rowsGeneration,
+            "rowsRequestId": matrix.rowsRequestId,
+            "ownerToken": matrix.ownerToken,
             "expected": matrix.expected.astype(bool).tolist(),
             "acquired": matrix.acquired.astype(bool).tolist(),
             "fresh": matrix.fresh.astype(bool).tolist(),
@@ -157,7 +187,6 @@ def _snapshot_payload_unlocked(runtime) -> dict[str, Any]:
             "diagnostics": dict(matrix.diagnostics),
             "rawHeader": matrix.rawHeader,
             "rawTrailer": matrix.rawTrailer,
-            # CAP compatibility fields are null outside capacitance mode.
             "correctedPf": _matrix_to_json(matrix.correctedPf),
             "rawPf": _matrix_to_json(matrix.rawPf),
             "userOffsetPf": _matrix_to_json(runtime.user_offsets_array()),
@@ -170,6 +199,9 @@ def _snapshot_payload_unlocked(runtime) -> dict[str, Any]:
             "resValues": _matrix_to_json(matrix.resValues),
             "connectionGeneration": matrix.connectionGeneration,
             "bootId": matrix.bootId,
+            "firmwareSession": matrix.firmwareSession,
+            "configRevision": matrix.configRevision,
+            "boundarySeq": matrix.boundarySeq,
             "quarantinedReason": matrix.quarantinedReason,
         },
         "capacitance": {
@@ -258,37 +290,24 @@ def _device_snapshot(runtime, measurement: dict[str, Any]) -> dict[str, Any]:
         "lastError": ready.get("err") or boot.get("err"),
         "protocol": protocol,
         "build": build,
+        "configAuthority": measurement.get("configAuthority"),
         "lifecycleEvents": list(runtime.deviceInfo.get("lifecycleEvents") or []),
     }
 
 
 def _derived_voltage(matrix, rail: dict[str, Any]) -> dict[str, Any]:
-    ground = np.asarray(matrix.voltValues, dtype=np.float64)
-    avdd_uv = rail.get("avddUv")
-    avss_uv = rail.get("avssUv")
-    # Derived voltage is permitted only across an explicit, equal firmware
-    # boot identity.  Missing IDs are unknown, not implicitly compatible.
-    same_boot = matrix.bootId is not None and rail.get("bootId") == matrix.bootId
-    rail_usable = bool(rail.get("valid") and rail.get("fresh") and same_boot and avdd_uv is not None and avss_uv is not None)
-    vss_relative = np.full((8, 8), np.nan, dtype=np.float64)
-    normalized = np.full((8, 8), np.nan, dtype=np.float64)
-    if rail_usable:
-        avdd_v = float(avdd_uv) * 1e-6
-        avss_v = float(avss_uv) * 1e-6
-        span = avdd_v - avss_v
-        vss_relative = ground - avss_v
-        if np.isfinite(span) and span > 0:
-            normalized = vss_relative / span
-        else:
-            rail_usable = False
-            vss_relative.fill(np.nan)
-            normalized.fill(np.nan)
+    transformed = transform_voltage_matrix(
+        matrix.voltValues,
+        frame_boot_id=matrix.bootId,
+        rail=rail,
+        reference="ground",
+    )
     return {
-        "groundV": _matrix_to_json(ground),
-        "vssRelativeV": _matrix_to_json(vss_relative),
-        "railNormalised": _matrix_to_json(normalized),
-        "derivedValid": rail_usable,
-        "railBootMatchesFrame": same_boot,
+        "groundV": _matrix_to_json(transformed["ground"]),
+        "vssRelativeV": _matrix_to_json(transformed["vssRelative"]),
+        "railNormalised": _matrix_to_json(transformed["railNormalised"]),
+        "derivedValid": bool(transformed["derivedValid"]),
+        "railBootMatchesFrame": bool(transformed["railBootMatchesFrame"]),
     }
 
 
@@ -304,7 +323,6 @@ def _display_matrix(runtime, matrix, derived_voltage: dict[str, Any] | None = No
             voltage_values = voltage_values * 100.0
         display[voltage_rows, :] = voltage_values[voltage_rows, :]
     if matrix.mode not in {"CAP", "MIXED"}:
-        # CAP offsets and Delta C/C0 are never applied to voltage/resistance.
         return display
     cap_rows = np.asarray([mode == "CAP" for mode in matrix.rowModes], dtype=bool)
     display[cap_rows, :] -= runtime.user_offsets_array()[cap_rows, :]
@@ -315,17 +333,18 @@ def _display_matrix(runtime, matrix, derived_voltage: dict[str, Any] | None = No
 
 
 def _primary_colour_domain(runtime, matrix) -> str:
+    volt_domain = runtime._voltage_colour_domain() if hasattr(runtime, "_voltage_colour_domain") else "voltage"
     if matrix.mode == "CAP":
         return "cap_delta" if runtime.ui.displayMode == DisplayMode.DELTA_PERCENT else "cap_absolute"
     if matrix.mode == "VOLT":
-        return "voltage"
+        return volt_domain
     if matrix.mode == "RES":
         return "resistance"
     for mode in matrix.rowModes[: matrix.activeRows]:
         if mode == "CAP":
             return "cap_delta" if runtime.ui.displayMode == DisplayMode.DELTA_PERCENT else "cap_absolute"
         if mode == "VOLT":
-            return "voltage"
+            return volt_domain
         if mode == "RES":
             return "resistance"
     return "cap_absolute"
@@ -333,7 +352,7 @@ def _primary_colour_domain(runtime, matrix) -> str:
 
 def _ads_snapshot(runtime) -> dict[str, Any]:
     diagnostics = dict(runtime.commands.adsDiagnostics)
-    identity = dict(diagnostics.get("identity") or _latest_log_fields(runtime, "ADS"))
+    identity = dict(diagnostics.get("identity") or {})
     diagnostics["identity"] = identity
     identity_available = bool(identity)
     chip = str(identity.get("chip", "unknown") or "unknown")
@@ -352,8 +371,13 @@ def _ads_snapshot(runtime) -> dict[str, Any]:
     return diagnostics
 
 
-def _rate_snapshot(runtime) -> dict[str, Any]:
-    sf50 = _latest_log_fields(runtime, "SF50")
+def _rate_snapshot(runtime, active_generation: int) -> dict[str, Any]:
+    perf = runtime.deviceInfo.get("performance") or {}
+    sf50_entry = perf.get("SF50") if isinstance(perf, dict) else None
+    if isinstance(sf50_entry, dict) and int(sf50_entry.get("sessionGeneration", -1)) == active_generation:
+        sf50 = dict(sf50_entry.get("rawFields") or {})
+    else:
+        sf50 = {}
     output_text = str(sf50.get("ofps", ""))
     output_parts = output_text.split("/") if output_text else []
     return {
@@ -365,15 +389,6 @@ def _rate_snapshot(runtime) -> dict[str, Any]:
         "targetFps": _optional_float(sf50.get("target")),
         "hostParserFps": float(runtime.stats.snapshot(0.0).get("parserFps", 0.0)),
     }
-
-
-def _latest_log_fields(runtime, tag: str) -> dict[str, str]:
-    rows = runtime.rawLogs.snapshot(show_data=True, limit=runtime.rawLogs.maxLines).get("rows", [])
-    active_generation = int(runtime.transport.status.get("sessionGeneration", 0) or 0)
-    for row in reversed(rows):
-        if row.get("tag") == tag and int(row.get("sessionGeneration", -1)) == active_generation:
-            return dict(row.get("parsedFields") or {})
-    return {}
 
 
 def _matrix_to_json(matrix: np.ndarray) -> list[list[float | None]]:

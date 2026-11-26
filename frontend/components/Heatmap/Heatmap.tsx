@@ -207,10 +207,13 @@ export function Heatmap({ snapshot, onSelectCell, onSetFreezeColor }: Props): JS
           }}
         />
       ) : null}
-      {snapshot?.frame.valid ? null : <div className="emptyOverlay">No data yet</div>}
-      {snapshot?.frame.quarantinedReason ? (
+      {snapshot?.frame.quarantinedReason === "DEVICE_SAFE_NO_ACTIVE_MODE" ? (
+        <div className="emptyOverlay">Device in SAFE state (no active measurement mode) {"\u2014"} select CAP/RES or run Recover</div>
+      ) : snapshot?.frame.quarantinedReason ? (
         <div className="emptyOverlay">Waiting for authoritative frame: {snapshot.frame.quarantinedReason}</div>
-      ) : null}
+      ) : snapshot?.frame.valid ? null : (
+        <div className="emptyOverlay">No data yet</div>
+      )}
     </section>
   );
 }
@@ -343,7 +346,7 @@ export function buildDynamicHeatmapOption(snapshot: BackendSnapshotPayload, sele
 
   const visualMaps = modes.map((mode, index) => {
     const domainData = data.filter((item) => item[4] && item[5] === mode);
-    const domain = colourDomainForMode(mode, snapshot.display.displayMode);
+    const domain = colourDomainForMode(mode, snapshot.display.displayMode, snapshot.display.voltageReference ?? "ground");
     const [min, max] = resolveColourRange(domainData, snapshot, domain);
     return buildDomainVisualMap(min, max, unitForModeInSnapshot(snapshot, mode), domain, index, modes.length, index);
   });
@@ -393,11 +396,15 @@ function buildDomainVisualMap(
     cap_absolute: ["#2166ac", "#f7f7f7", "#b2182b"],
     cap_delta: ["#2166ac", "#f7f7f7", "#b2182b"],
     voltage: ["#313695", "#ffffbf", "#a50026"],
+    voltage_ground: ["#313695", "#ffffbf", "#a50026"],
+    voltage_vss_relative: ["#313695", "#ffffbf", "#a50026"],
+    voltage_rail_normalized: ["#313695", "#ffffbf", "#a50026"],
     resistance: ["#2c7bb6", "#ffffbf", "#d7191c"]
   };
   const left = domainCount === 1 ? "center" : `${4 + (positionIndex * 92) / domainCount}%`;
+  const scaleId = domain.startsWith("voltage") ? "voltage-scale" : `${domain}-scale`;
   return {
-    id: `${domain}-scale`,
+    id: scaleId,
     min,
     max,
     dimension: 2,
@@ -423,14 +430,14 @@ export function formatHeatmapCellLabel(
     return "";
   }
   const cell = cellMeasurementState(snapshot.matrix, row, col);
-  if (!cell.valid) {
-    return cell.errorCode === null ? "invalid" : `X${cell.errorCode.toString(16).toUpperCase().padStart(2, "0")}`;
-  }
   if (cell.acquisitionKnown && !cell.expected) {
     return "not expected";
   }
   if (cell.acquisitionKnown && !cell.acquired) {
     return "not acquired";
+  }
+  if (!cell.valid) {
+    return cell.errorCode === null ? "invalid" : `X${cell.errorCode.toString(16).toUpperCase().padStart(2, "0")}`;
   }
   if (!cell.fresh) {
     return "stale";
@@ -487,8 +494,13 @@ export function formatHeatmapTooltip(params: echarts.TooltipComponentFormatterCa
     `Error: ${formatErrorCode(cell.errorCode)}${cell.errorReason ? ` \u2014 ${escapeHtml(cell.errorReason)}` : ""}`,
     "<span class=\"tooltipDiagnostics\">Frame diagnostics</span>",
     `Seq: ${snapshot.frame.seq ?? "-"}`,
+    `Session: ${escapeHtml(snapshot.frame.firmwareSession || snapshot.configAuthority?.sessionId || "-")}`,
+    `Boot ID: ${snapshot.frame.bootId ?? snapshot.device?.bootId ?? "-"}`,
+    `Config rev: ${snapshot.frame.configRevision ?? snapshot.configAuthority?.revision ?? "-"}`,
     `Generation: ${snapshot.frame.profileGeneration ?? snapshot.matrix.generation ?? snapshot.measurement?.generation ?? "-"}`,
     `Request ID: ${snapshot.frame.profileRequestId ?? snapshot.matrix.requestId ?? snapshot.measurement?.requestId ?? "-"}`,
+    `Mode gen/rid: ${snapshot.frame.modeGeneration ?? "-"} / ${snapshot.frame.modeRequestId ?? "-"}`,
+    `Rows gen/rid: ${snapshot.frame.rowsGeneration ?? "-"} / ${snapshot.frame.rowsRequestId ?? "-"}`,
     `Source: ${escapeHtml(snapshot.matrix.sourceTransport || snapshot.connection.mode)}`
   );
   if (mode === "VOLT") {

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import csv
+import math
 from typing import Any
 
 from sensorarray_app.domain.models import LogCategory, normalize_row_modes
 
+MAX_INT_TOKEN_LEN = 24
+UINT32_MAX = 0xFFFFFFFF
 
 BATTERY_TAGS = {"AB50", "ABAT", "BATD", "BATERR"}
 
@@ -45,6 +48,7 @@ KNOWN_LOG_TAGS = {
     "ADS",
     "MODE",
     "ROWS",
+    "ROWMODES",
     "STATE",
     "RCMD",
     "RAPP",
@@ -81,6 +85,51 @@ KNOWN_LOG_TAGS = {
     "CALLD",
     "APP_FATAL",
     "CTRLDROP",
+    # Protocol v2 (5cc4d7d) tags
+    "CONFIG",
+    "B20",
+    "ROUTE",
+    "USB",
+    "USBQ",
+    "SERIAL",
+    "CAPS2",
+    "WIFI",
+    "WIFIREQ",
+    "WTERM",
+    "WIFIGUARD",
+    "WIFIQ",
+    "RECOVERY",
+    "RESTART",
+    "SCHED",
+    "SPI",
+    "SPISOURCE",
+    "SPI_SWEEP",
+    "FRONTENDS",
+    "MEM",
+    "MEMFAIL",
+    "PANIC",
+    "CPUOWNER",
+    "SCHEDWHY",
+    "BLELINK",
+    "BLETX",
+    "BLESVC",
+    "BLEFLOW",
+    "BLESNAP",
+    "BLEGUARD",
+    "BLELOG",
+    "SNAPSRC",
+    "SNAPNET",
+    "ADSTIMING",
+    "ADSTERM",
+    "ADSFAULT",
+    "ADSFAULTRAIL",
+    "ADSFAULTCTX",
+    "ADSFAULTREG",
+    "ADSFAULTTXN",
+    "CERR",
+    "CMDERR_SUM",
+    "BLERXERR",
+    "CONFIG_TERM_DROP",
 }
 
 
@@ -105,9 +154,12 @@ def parse_key_values(line: str) -> dict[str, str]:
 
 
 def _severity_for_tag(tag: str) -> str:
-    if tag in {"ERR", "MERR", "RMERR", "RERR", "FERR", "MFAULT", "APP_FATAL", "CMDERR"} or tag.startswith("ERROR"):
+    if (
+        tag in {"ERR", "MERR", "RMERR", "RERR", "FERR", "CERR", "MFAULT", "APP_FATAL", "CMDERR", "PANIC", "MEMFAIL"}
+        or tag.startswith(("ERROR", "ADSFAULT"))
+    ):
         return "error"
-    if tag.startswith("WARN"):
+    if tag.startswith("WARN") or tag in {"TXDROP", "CTRLDROP", "CONFIG_TERM_DROP", "WIFIGUARD", "BLEGUARD"}:
         return "warning"
     return "info"
 
@@ -115,15 +167,24 @@ def _severity_for_tag(tag: str) -> str:
 def _log_category(tag: str, source: str) -> str:
     if source == "host":
         return LogCategory.HOST.value
-    if tag in {"C", "V", "R", "M", "MR", "K"} or (
+    if tag in {"C", "V", "R", "M", "MR", "K", "B20"} or (
         len(tag) > 1 and tag[0] in {"D", "P"} and tag[1:].isdigit()
     ):
         return LogCategory.MEASUREMENT.value
-    if tag in {"BOOT", "READY", "RST", "RMAPP", "RMERR", "MAPP", "MERR", "RAPP", "FAPP", "FERR"}:
+    if tag in {
+        "BOOT", "READY", "RST", "RMAPP", "RMERR", "MAPP", "MERR", "RAPP",
+        "FAPP", "FERR", "RECOVERY", "RESTART", "PANIC", "WTERM",
+    }:
         return LogCategory.LIFECYCLE.value
-    if tag in {"MFAULT", "APP_FATAL", "TXDROP", "CTRLDROP", "BLECORRUPT", "CMDERR"} or "FAULT" in tag:
+    if (
+        tag in {"MFAULT", "APP_FATAL", "TXDROP", "CTRLDROP", "BLECORRUPT", "CMDERR", "CMDERR_SUM", "MEMFAIL", "BLERXERR", "CONFIG_TERM_DROP"}
+        or "FAULT" in tag
+    ):
         return LogCategory.FAULT.value
-    if tag in {"ACK", "ERR", "RCMD", "MACK", "RMACK", "RACK", "FACK", "MODE", "ROWS", "ROWMODES"}:
+    if tag in {
+        "ACK", "ERR", "RCMD", "MACK", "RMACK", "RACK", "FACK",
+        "MODE", "ROWS", "ROWMODES", "CONFIG", "CAPS2", "WIFI", "WIFIREQ",
+    }:
         return LogCategory.CONTROL.value
     return LogCategory.DIAGNOSTIC.value
 
@@ -164,19 +225,33 @@ def _optional_bool(value: str | None) -> bool | None:
 def _optional_int(value: str | None) -> int | None:
     if value is None:
         return None
+    text = str(value).strip()
+    if not text or len(text) > MAX_INT_TOKEN_LEN or text.lower() in {"na", "unknown"}:
+        return None
     try:
-        return int(str(value).strip(), 0)
+        return int(text, 0)
     except ValueError:
         return None
+
+
+def _optional_uint_sentinel(value: str | None) -> int | None:
+    parsed = _optional_int(value)
+    if parsed is None or parsed < 0 or parsed == UINT32_MAX:
+        return None
+    return parsed
 
 
 def _optional_float(value: str | None) -> float | None:
     if value is None:
         return None
+    text = str(value).strip()
+    if not text or len(text) > 32 or text.lower() in {"na", "nan", "inf", "+inf", "-inf", "infinity", "-infinity"}:
+        return None
     try:
-        return float(str(value).strip())
+        parsed = float(text)
     except ValueError:
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _split_int_tuple(value: str | None) -> tuple[int, ...]:
@@ -201,7 +276,7 @@ def _split_float_tuple(value: str | None) -> tuple[float, ...]:
     if value is None or value == "":
         return ()
     parsed = tuple(_optional_float(item) for item in str(value).split("/"))
-    return tuple(float(item) for item in parsed if item is not None)
+    return tuple(float(item) for item in parsed if item is not None and math.isfinite(item))
 
 
 def _metric_value(value: str) -> Any:
