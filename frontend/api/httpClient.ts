@@ -15,6 +15,8 @@ import type {
   SetupProfile,
   SetupProfileApplyResponse,
   TransportMode,
+  VoltageRailRequest,
+  VoltageRailResponse,
   WifiDevice,
   WriteCommandRequest,
   WriteCommandResponse
@@ -46,6 +48,10 @@ export class BackendHttpClient {
 
   async setRowModes(request: RowModesRequest): Promise<RowModesResponse> {
     return this.post<RowModesResponse>("/api/measurement/row-modes", request);
+  }
+
+  async configureVoltageRail(request: VoltageRailRequest): Promise<VoltageRailResponse> {
+    return this.post<VoltageRailResponse>("/api/measurement/rail", request);
   }
 
   async listSerialPorts(): Promise<SerialPortsResponse> {

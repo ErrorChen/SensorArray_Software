@@ -70,6 +70,8 @@ KNOWN_LOG_TAGS = {
     "PROTO50",
     "LOGTRUNC",
     "RAIL",
+    "RAIL_UNAVAILABLE",
+    "RAIL_REFRESH",
     "BOOT",
     "READY",
     "PROTO",
@@ -159,7 +161,14 @@ def _severity_for_tag(tag: str) -> str:
         or tag.startswith(("ERROR", "ADSFAULT"))
     ):
         return "error"
-    if tag.startswith("WARN") or tag in {"TXDROP", "CTRLDROP", "CONFIG_TERM_DROP", "WIFIGUARD", "BLEGUARD"}:
+    if tag.startswith("WARN") or tag in {
+        "TXDROP",
+        "CTRLDROP",
+        "CONFIG_TERM_DROP",
+        "WIFIGUARD",
+        "BLEGUARD",
+        "RAIL_UNAVAILABLE",
+    }:
         return "warning"
     return "info"
 
@@ -177,7 +186,19 @@ def _log_category(tag: str, source: str) -> str:
     }:
         return LogCategory.LIFECYCLE.value
     if (
-        tag in {"MFAULT", "APP_FATAL", "TXDROP", "CTRLDROP", "BLECORRUPT", "CMDERR", "CMDERR_SUM", "MEMFAIL", "BLERXERR", "CONFIG_TERM_DROP"}
+        tag in {
+            "MFAULT",
+            "APP_FATAL",
+            "TXDROP",
+            "CTRLDROP",
+            "BLECORRUPT",
+            "CMDERR",
+            "CMDERR_SUM",
+            "MEMFAIL",
+            "BLERXERR",
+            "CONFIG_TERM_DROP",
+            "RAIL_UNAVAILABLE",
+        }
         or "FAULT" in tag
     ):
         return LogCategory.FAULT.value

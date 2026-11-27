@@ -26,7 +26,15 @@ const modes: MeasurementMode[] = ["CAP", "VOLT", "RES"];
 
 export function MeasurementModeControl({ client, snapshot, setupProfile, onSetupProfileChange, onError }: Props): JSX.Element {
   const [requestingMode, setRequestingMode] = useState<MeasurementMode | null>(null);
+  const [applyingRail, setApplyingRail] = useState(false);
   const [localError, setLocalError] = useState("");
+  const [avddDraft, setAvddDraft] = useState(() => formatRailInput(setupProfile.voltageRail.measuredAvddV));
+  const [avssDraft, setAvssDraft] = useState(() => formatRailInput(setupProfile.voltageRail.measuredAvssV));
+
+  useEffect(() => {
+    setAvddDraft(formatRailInput(setupProfile.voltageRail.measuredAvddV));
+    setAvssDraft(formatRailInput(setupProfile.voltageRail.measuredAvssV));
+  }, [setupProfile.voltageRail.measuredAvddV, setupProfile.voltageRail.measuredAvssV]);
 
   useEffect(() => {
     const measurement = snapshot?.measurement;
@@ -52,9 +60,63 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
   const isMixedActive = authorityMode === "MIXED" || snapshot?.frame?.layout === "MIXED";
   const deviceState = snapshot?.measurement?.deviceState ?? snapshot?.configAuthority?.state;
   const isNoActiveMode = authorityMode === "NONE" || deviceState === "SAFE" || deviceState === "UNINITIALISED";
+  const railMonitorUnavailable = snapshot?.device?.protocol?.railMonitorCapability === "unavailable";
+  const railTelemetry = snapshot?.measurement?.railTelemetry;
+  const externalRailActive = Boolean(
+    snapshot?.measurement?.rail?.configured ||
+      (railTelemetry?.source === "external" && railTelemetry?.valid)
+  );
+  const parsedAvddV = parseRailDraft(avddDraft);
+  const parsedAvssV = parseRailDraft(avssDraft);
+  const railDraftValid =
+    parsedAvddV !== null &&
+    parsedAvssV !== null &&
+    parsedAvddV > 0 &&
+    parsedAvssV < 0 &&
+    parsedAvddV - parsedAvssV >= 3.5 &&
+    parsedAvddV - parsedAvssV <= 6.0;
+  const inAppliedVolt = !isNoActiveMode && !isMixedActive && view.appliedMode === "VOLT";
+
+  function updateRailDraft(nextAvdd: string, nextAvss: string): void {
+    setAvddDraft(nextAvdd);
+    setAvssDraft(nextAvss);
+    setLocalError("");
+    const avdd = parseRailDraft(nextAvdd);
+    const avss = parseRailDraft(nextAvss);
+    onSetupProfileChange({
+      ...setupProfile,
+      voltageRail: {
+        measuredAvddV: avdd,
+        measuredAvssV: avss
+      }
+    });
+  }
+
+  async function applyExternalRail(): Promise<void> {
+    if (!client || view.busy || applyingRail || !railDraftValid || parsedAvddV === null || parsedAvssV === null) {
+      return;
+    }
+    setLocalError("");
+    setApplyingRail(true);
+    try {
+      const response = await client.configureVoltageRail({
+        measuredAvddV: parsedAvddV,
+        measuredAvssV: parsedAvssV
+      });
+      if (response.ok === false) {
+        throw new Error(response.error || "Firmware rejected external rail calibration");
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setLocalError(message);
+      onError(message);
+    } finally {
+      setApplyingRail(false);
+    }
+  }
 
   async function requestMode(mode: MeasurementMode): Promise<void> {
-    if (!client || view.busy || requestingMode) {
+    if (!client || view.busy || requestingMode || applyingRail) {
       return;
     }
     setLocalError("");
@@ -68,9 +130,18 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
     });
     setRequestingMode(mode);
     try {
-      // MODE remains the backward-compatible, atomic firmware quick action.
-      // Rail acquisition is owned by firmware and is never a prerequisite.
-      const response = await client.setMeasurementMode({ mode });
+      const canAttachExternalRail =
+        railMonitorUnavailable &&
+        mode === "VOLT" &&
+        !externalRailActive &&
+        railDraftValid &&
+        parsedAvddV !== null &&
+        parsedAvssV !== null;
+      const response = await client.setMeasurementMode(
+        canAttachExternalRail
+          ? { mode, measuredAvddV: parsedAvddV, measuredAvssV: parsedAvssV }
+          : { mode }
+      );
       if (response.ok === false) {
         throw new Error(response.error || `Firmware rejected ${mode} mode`);
       }
@@ -81,6 +152,9 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
       setRequestingMode(null);
     }
   }
+
+  const displayedError = localError || view.error;
+  const showsNotSupportedRailError = displayedError.includes("0x106");
 
   return (
     <div className="controlGroup measurementModeControl" data-testid="measurement-mode-control">
@@ -102,7 +176,7 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
           <button
             key={mode}
             className={!isMixedActive && !isNoActiveMode && view.appliedMode === mode && !view.pendingMode ? "active" : ""}
-            disabled={!client || view.busy || requestingMode !== null || (mode === "CAP" && capRestartRequired)}
+            disabled={!client || view.busy || applyingRail || requestingMode !== null || (mode === "CAP" && capRestartRequired)}
             title={mode === "CAP" && capRestartRequired ? "Restart the device to reinitialise FDC frontends before selecting CAP" : undefined}
             aria-pressed={!isMixedActive && !isNoActiveMode && view.appliedMode === mode && !view.pendingMode}
             onClick={() => void requestMode(mode)}
@@ -120,11 +194,58 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
         <div className="modeOnlyNotice">Resync pending (`CONFIG?` / `STATE?`) before admitting frames.</div>
       ) : null}
       {capRestartRequired ? <div className="modeOnlyNotice">CAP is unavailable while FDC shutdown is active. Restart the device first.</div> : null}
-      <div className={`measurementTransition ${view.error || localError ? "error" : ""}`} data-testid="measurement-transition-state">
+      <div className={`measurementTransition ${displayedError ? "error" : ""}`} data-testid="measurement-transition-state">
         {requestingMode ? `Requesting ${requestingMode}\u2026` : view.status}
       </div>
-      <RailTelemetryReadout telemetry={snapshot?.measurement?.railTelemetry} />
-      {localError || view.error ? <div className="inlineError compactMessage">{localError || view.error}</div> : null}
+      <RailTelemetryReadout telemetry={railTelemetry} />
+      {railMonitorUnavailable ? (
+        <div className="externalRailCalibration" data-testid="external-rail-calibration">
+          <div className="modeOnlyNotice">
+            {externalRailActive
+              ? "External RAILCFG calibration is active."
+              : railTelemetry?.valid
+                ? "Board has no isolated rail monitor; VOLT reuses the last RES monitor span, or apply external AVDD/AVSS below for higher accuracy."
+                : "Board has no isolated rail monitor (railMonitor=unavailable). Run RES once or apply measured AVDD/AVSS (RAILCFG) before entering VOLT."}
+          </div>
+          <div className="railInputRow">
+            <label>
+              <span>Measured AVDD to GND (V)</span>
+              <input
+                type="number"
+                step="0.001"
+                placeholder="3.300"
+                value={avddDraft}
+                disabled={view.busy || applyingRail}
+                onChange={(event) => updateRailDraft(event.target.value, avssDraft)}
+              />
+            </label>
+            <label>
+              <span>Measured AVSS to GND (V)</span>
+              <input
+                type="number"
+                step="0.001"
+                placeholder="-1.800"
+                value={avssDraft}
+                disabled={view.busy || applyingRail}
+                onChange={(event) => updateRailDraft(avddDraft, event.target.value)}
+              />
+            </label>
+          </div>
+          <button
+            disabled={!client || view.busy || applyingRail || !railDraftValid || inAppliedVolt}
+            title={inAppliedVolt ? "Switch to CAP, RES, or SAFE before applying RAILCFG" : undefined}
+            onClick={() => void applyExternalRail()}
+          >
+            {applyingRail ? "Applying rail calibration\u2026" : "Apply rail calibration"}
+          </button>
+        </div>
+      ) : null}
+      {displayedError ? <div className="inlineError compactMessage">{displayedError}</div> : null}
+      {showsNotSupportedRailError ? (
+        <div className="modeOnlyNotice">
+          Error 0x106 (ESP_ERR_NOT_SUPPORTED): This board cannot sample supply rails automatically during VOLT. Run RES once or apply external AVDD/AVSS rail calibration before switching to VOLT.
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -186,4 +307,17 @@ function telemetryAgeSeconds(telemetry: RailTelemetry | undefined): number | nul
 
 function formatAge(seconds: number): string {
   return seconds < 10 ? `${seconds.toFixed(1)} s` : `${Math.round(seconds)} s`;
+}
+
+function formatRailInput(value: number | null): string {
+  return typeof value === "number" && Number.isFinite(value) ? String(value) : "";
+}
+
+function parseRailDraft(text: string): number | null {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
 }

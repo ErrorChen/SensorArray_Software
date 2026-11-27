@@ -126,11 +126,10 @@ Thus a lone positive resistance cell is above the colour midpoint instead of
 neutral white. Frontend fallback is retained only for legacy snapshots that do
 not contain typed backend ranges.
 
-## Read-only rail telemetry
+## Rail telemetry and external calibration
 
-The production UI has no editable AVDD-to-GND or AVSS-to-GND inputs. Normal
-VOLT and row-profile actions do not configure rails. Firmware owns its
-automatic internal ADS rail monitor, and the panel shows a read-only result:
+When firmware provides internal rail monitoring, the production UI keeps rail
+telemetry strictly read-only with no AVDD/AVSS inputs:
 
 ```text
 ADS analogue rail span
@@ -139,10 +138,19 @@ fresh
 source: internal monitor
 ```
 
+When firmware advertises `railMonitor=unavailable` in `PROTO`, the panel also
+reveals optional `Measured AVDD to GND (V)` / `Measured AVSS to GND (V)`
+inputs and an **Apply rail calibration** action (`POST /api/measurement/rail`,
+available outside `VOLT` mode). When valid external values are entered or
+stored in the setup profile and no active external rail is present yet on the
+current boot, requesting `VOLT` or a `VOLT`-containing row profile
+automatically chains `RAILCFG` (`RACK` → `RAPP`) before sending `MODE=VOLT` or
+`ROWMODES=...`; otherwise the host sends `MODE=VOLT` / `ROWMODES` directly so
+firmware reuses its last valid `RES` monitor rail.
+
 A stale value keeps the span and displays its age. Missing/invalid telemetry is
-shown as **Rail unavailable** with the reported reason. The legacy rail API and
-raw command remain available only for debug/old replay compatibility and are
-not exposed as a normal setup workflow.
+shown as **Rail unavailable** with the reported reason, and `0x106` errors
+display actionable guidance.
 
 ## Battery status
 
@@ -175,9 +183,9 @@ The setup profile stores:
 
 `rows` accepts all integers 1 through 8. `rowModes` must contain exactly eight
 CAP/VOLT/RES values. An old profile without it is migrated by repeating the old
-`measurementMode`, or CAP if that field is absent. Old `voltageRail` fields are
-still readable/round-trippable but are neither displayed nor automatically
-sent.
+`measurementMode`, or CAP if that field is absent. `voltageRail` fields remain
+loadable and editable for `railMonitor=unavailable` external `RAILCFG` calibration,
+while remaining hidden and ignored on boards with internal rail monitoring.
 
 ## Replay and hardware evidence
 

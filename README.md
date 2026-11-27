@@ -14,7 +14,7 @@
 
 It supports homogeneous and per-row heterogeneous acquisition across three physical quantities:
 - **Capacitance (`CAP`)** — `pF` (with 33 pF hardware circuit offset compensation, user per-cell offsets, 2 s median baseline capture, and `ΔC/C0 %` relative mode)
-- **Voltage (`VOLT`)** — `V` (signed integer microvolts `scale=-6`, packed `PGA` gain/bypass diagnostics, and boot-matched VSS-relative derivation)
+- **Voltage (`VOLT`)** — `V` (signed integer microvolts `scale=-6`, packed `PGA` gain/bypass diagnostics, boot-matched VSS-relative derivation, and capability-aware external `RAILCFG` calibration when `railMonitor=unavailable`)
 - **Resistance (`RES`)** — `Ω` (integer milliohms `scale=-3` and packed `PGA` diagnostics)
 
 Two independent, strictly correlated command transactions configure measurement modes:
@@ -168,8 +168,9 @@ To run the Python backend standalone (e.g. for API debugging):
 | `GET /api/status` | Full authoritative snapshot (connection, measurement, rowProfile, matrix, telemetry, colourRanges) |
 | `WS  /ws/stream` | Real-time snapshot & history stream |
 | `POST /api/rows` | Request active physical row count (`1..8`) |
-| `GET / POST /api/measurement/mode` | Query or issue global `MODE=CAP\|VOLT\|RES` transaction |
+| `GET / POST /api/measurement/mode` | Query or issue global `MODE=CAP\|VOLT\|RES` transaction (auto-chains `RAILCFG` first when `railMonitor=unavailable` and external rails are supplied) |
 | `GET / POST /api/measurement/row-modes` | Query or issue atomic 8-row `ROWMODES=<8 chars>` transaction (`{"modes": [...]}`) |
+| `POST /api/measurement/rail` | Apply external `RAILCFG=<AVDD_uV>,<AVSS_uV>` calibration outside `VOLT` (for `railMonitor=unavailable` boards) |
 | `POST /api/export/session` | Export Session Schema V3 (`csv`, `xlsx`, `mat`, `h5`, or mixed `zip`) |
 | `POST /api/import/session` | Import saved session file into offline inspection / Replay |
 
@@ -228,7 +229,7 @@ Output artifacts (`win-unpacked/SensorArray.exe` and the NSIS installer) are gen
 
 系统原生支持三种物理量的全阵列同构采集及按行异构混合采集：
 - **电容（`CAP`）**：单位 `pF`，内置 33 pF 硬件电路偏置补偿、单点用户校准偏移、2 秒中位数基线采集以及 `ΔC/C0 (%)` 相对变化率视图。
-- **电压（`VOLT`）**：单位 `V`（底层有符号整数微伏 `scale=-6`），支持压缩 `PGA` 增益/旁路状态诊断，以及基于同启动周期（`bootId`）内部轨跨度的 VSS 相对电压派生。
+- **电压（`VOLT`）**：单位 `V`（底层有符号整数微伏 `scale=-6`），支持压缩 `PGA` 增益/旁路状态诊断、基于同启动周期（`bootId`）轨跨度的 VSS 相对电压派生，以及针对 `railMonitor=unavailable` 板型的外部 `RAILCFG` 按需校准串联。
 - **电阻（`RES`）**：单位 `Ω`（底层整数毫欧 `scale=-3`），支持 `PGA` 增益状态与开路/超量程错误码（`Xhh`）透明呈现。
 
 支持两套相互独立、严格校验请求 ID 的模式切换事务：

@@ -154,6 +154,39 @@ class BackendRuntime(
             "rows": rows,
         }
 
+    def _rail_monitor_unavailable(self) -> bool:
+        protocol = self.deviceInfo.get("protocol")
+        if not isinstance(protocol, dict):
+            return False
+        return str(protocol.get("railMonitorCapability") or "").strip().lower() == "unavailable"
+
+    def _has_active_external_rail(self) -> bool:
+        if self.commands.railConfigured:
+            return True
+        rail = self.telemetry.railTelemetry
+        if rail is None or rail.source != "external" or not rail.valid:
+            return False
+        return (
+            self.commands.bootId is None
+            or rail.bootId is None
+            or int(rail.bootId) == int(self.commands.bootId)
+        )
+
+    def _resolve_external_rail_uv(
+        self,
+        measured_avdd_v: float | None,
+        measured_avss_v: float | None,
+    ) -> tuple[float, float, int, int] | None:
+        if measured_avdd_v is not None and measured_avss_v is not None:
+            raw_avdd, raw_avss = measured_avdd_v, measured_avss_v
+        elif measured_avdd_v is None and measured_avss_v is None and self.measuredAvddV is not None and self.measuredAvssV is not None:
+            raw_avdd, raw_avss = self.measuredAvddV, self.measuredAvssV
+        else:
+            return None
+        avdd_v = _finite_float(raw_avdd, "measuredAvddV")
+        avss_v = _finite_float(raw_avss, "measuredAvssV")
+        return avdd_v, avss_v, int(round(avdd_v * 1_000_000.0)), int(round(avss_v * 1_000_000.0))
+
     def request_measurement_mode_api(
         self,
         mode: str,
@@ -163,16 +196,72 @@ class BackendRuntime(
         normalized = str(mode).strip().upper()
         normalized = {"CAPACITANCE": "CAP", "VOLTAGE": "VOLT", "RESISTANCE": "RES"}.get(normalized, normalized)
         self._guard_cap_available((normalized,))
-        # measuredAvddV/measuredAvssV remain accepted for wire/API backwards
-        # compatibility, but normal MODE operation no longer configures rails.
-        # The legacy /rail endpoint is the only path which emits RAILCFG.
+        if (
+            self._rail_monitor_unavailable()
+            and normalized == "VOLT"
+            and not self._has_active_external_rail()
+            and self.commands.appliedMode != "VOLT"
+        ):
+            resolved = self._resolve_external_rail_uv(measured_avdd_v, measured_avss_v)
+            if resolved is not None:
+                avdd_v, avss_v, avdd_uv, avss_uv = resolved
+                self.measuredAvddV = avdd_v
+                self.measuredAvssV = avss_v
+                self.commands.request_rail(
+                    avdd_uv,
+                    avss_uv,
+                    self.transport.send_command,
+                    desired_mode="VOLT",
+                )
+                self._host_log(
+                    "Commands",
+                    "info",
+                    f"RAILCFG={avdd_uv},{avss_uv} requested before MODE=VOLT (railMonitor=unavailable)",
+                )
+                self.preferredMeasurementMode = normalized
+                return {"ok": True, "measurement": self.commands.measurement_snapshot()}
+        # When firmware has an isolated internal monitor (or no external rail was
+        # supplied), MODE=<target> goes straight through and legacy rail args are ignored.
         super().request_measurement_mode(normalized)
         self.preferredMeasurementMode = normalized
         return {"ok": True, "measurement": self.commands.measurement_snapshot()}
 
-    def request_row_modes_api(self, modes: Any) -> dict[str, Any]:
+    def request_row_modes_api(
+        self,
+        modes: Any,
+        measured_avdd_v: float | None = None,
+        measured_avss_v: float | None = None,
+    ) -> dict[str, Any]:
         normalized = _normalize_row_modes(modes)
         self._guard_cap_available(normalized)
+        if (
+            self._rail_monitor_unavailable()
+            and "VOLT" in normalized
+            and not self._has_active_external_rail()
+            and self.commands.appliedMode != "VOLT"
+        ):
+            resolved = self._resolve_external_rail_uv(measured_avdd_v, measured_avss_v)
+            if resolved is not None:
+                avdd_v, avss_v, avdd_uv, avss_uv = resolved
+                self.measuredAvddV = avdd_v
+                self.measuredAvssV = avss_v
+                self.commands.request_rail(
+                    avdd_uv,
+                    avss_uv,
+                    self.transport.send_command,
+                    desired_row_modes=normalized,
+                )
+                self._host_log(
+                    "Commands",
+                    "info",
+                    f"RAILCFG={avdd_uv},{avss_uv} requested before ROWMODES (railMonitor=unavailable)",
+                )
+                self.preferredRowModes = normalized
+                return {
+                    "ok": True,
+                    "modes": list(normalized),
+                    "measurement": self.commands.measurement_snapshot(),
+                }
         super().request_row_modes(normalized)
         self.preferredRowModes = normalized
         return {

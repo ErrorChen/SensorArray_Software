@@ -16,6 +16,7 @@ export type StatusCategory =
   | "Battery"
   | "I2C"
   | "Firmware"
+  | "Protocol"
   | "Error"
   | "Other";
 
@@ -155,7 +156,53 @@ export const logTagSchemas: Record<string, LogTagSchema> = {
     severity: countersSeverity(["err", "fail", "nack"])
   },
   BATD: batterySchema("Battery detail"),
-  ARL: batterySchema("Analog rail reading"),
+  ARL: {
+    ...batterySchema("Analog rail reading"),
+    category: "Measurement",
+    fieldLabels: {
+      ...batterySchema("Analog rail reading").fieldLabels,
+      src: "Rail source (src)",
+      source: "Rail source (source)",
+      raw: "Monitor ADC raw code (raw)",
+      mon: "Monitor ADC µV (mon)",
+      avdd: "AVDD µV (avdd)",
+      avss: "AVSS µV (avss)",
+      exp: "Expected span µV (exp)",
+      err: "Rail error µV (err)",
+      ref: "Reference state (ref)",
+      pwr: "ADS POWER register (pwr)",
+      mux: "ADS INPMUX register (mux)",
+      split: "Rail split mode (split)",
+      aincom: "AINCOM mode (aincom)",
+      uncertaintyUv: "Uncertainty µV (uncertaintyUv)",
+      calUs: "Calibration timestamp µs (calUs)",
+      bootId: "Boot ID (bootId)",
+      session: "Session ID (session)"
+    },
+    severity: (_row, details) => (details.rv === 0 || details.rs === "bad" ? "warn" : "ok")
+  },
+  RAIL: {
+    category: "Measurement",
+    title: "Analog rail telemetry",
+    explanation: "Analog supply rail telemetry reported by firmware.",
+    fieldLabels: {
+      src: "Rail source (src)",
+      source: "Rail source (source)",
+      rail: "Analog rail span µV (rail)",
+      railSpanUv: "Analog rail span µV (railSpanUv)",
+      avdd: "AVDD µV (avdd)",
+      avss: "AVSS µV (avss)",
+      rv: "Rail voltage valid (rv)",
+      rs: "Rail status (rs)",
+      age: "Sample age frames (age)",
+      ageMs: "Sample age ms (ageMs)",
+      valid: "Valid flag (valid)",
+      fresh: "Fresh flag (fresh)",
+      reason: "Reason (reason)",
+      split: "Rail split mode (split)"
+    },
+    severity: (_row, details) => (details.rv === 0 || details.valid === false || details.rs === "bad" ? "warn" : "ok")
+  },
   ADS: {
     category: "ADS",
     title: "ADS converter identity",
@@ -278,8 +325,46 @@ export const logTagSchemas: Record<string, LogTagSchema> = {
     category: "Measurement",
     title: "Measurement runtime fault",
     explanation: "Firmware reported a measurement fault or restore failure.",
-    fieldLabels: { id: "Request ID (id)", state: "Device state (state)", err: "Firmware error (err)", restore: "Restore result (restore)" },
+    fieldLabels: {
+      id: "Request ID (id)",
+      mode: "Active mode (mode)",
+      profile: "Row profile (profile)",
+      seq: "Frame sequence (seq)",
+      state: "Device state (state)",
+      err: "Firmware error (err)",
+      route: "Route state (route)",
+      stage: "Fault stage (stage)",
+      reason: "Fault reason (reason)",
+      rail: "Rail status (rail)",
+      cmd: "Command (cmd)",
+      restore: "Restore result (restore)"
+    },
     severity: "error"
+  },
+  RAIL_UNAVAILABLE: {
+    category: "Measurement",
+    title: "Isolated rail monitor unavailable",
+    explanation: "Board hardware lacks an isolated rail monitor; run RES once or apply external RAILCFG calibration before VOLT.",
+    fieldLabels: {
+      seq: "Frame sequence (seq)",
+      capability: "Rail monitor capability (capability)",
+      reason: "Reason (reason)",
+      action: "Required action (action)"
+    },
+    severity: "warn"
+  },
+  RAIL_REFRESH: {
+    category: "Measurement",
+    title: "Voltage rail refresh",
+    explanation: "Firmware attempted a boundary rail refresh during VOLT mode.",
+    fieldLabels: {
+      mode: "Mode (mode)",
+      seq: "Frame sequence (seq)",
+      err: "Firmware error (err)",
+      monitorUs: "Monitor duration µs (monitorUs)",
+      routeUs: "Route transition µs (routeUs)"
+    },
+    severity: diagnosticSeverity
   },
   RACK: {
     category: "Measurement",
@@ -371,6 +456,24 @@ export const logTagSchemas: Record<string, LogTagSchema> = {
     },
     severity: countersSeverity(["missing", "timeout", "crc", "length"])
   },
+  PROTO: {
+    category: "Protocol",
+    title: "Firmware protocol capabilities",
+    explanation: "Firmware advertised its protocol version, frame limits, and hardware capabilities.",
+    fieldLabels: {
+      version: "Protocol version (version)",
+      wires: "Wire encoding (wires)",
+      ctrlMax: "Control line max bytes (ctrlMax)",
+      dataMax: "Data frame max bytes (dataMax)",
+      channels: "Channels (channels)",
+      caps: "Capabilities (caps)",
+      legacyGen: "Legacy generation mode (legacyGen)",
+      railMonitor: "Rail monitor capability (railMonitor)",
+      adcCrc: "ADC CRC mode (adcCrc)",
+      usbBackend: "USB backend capability (usbBackend)"
+    },
+    severity: "info"
+  },
   PROTO50: {
     category: "Parser",
     title: "Protocol parser statistics",
@@ -381,9 +484,11 @@ export const logTagSchemas: Record<string, LogTagSchema> = {
       cap: "Capacitance frame count (cap)",
       volt: "Voltage frame count (volt)",
       res: "Resistance frame count (res)",
+      mixed: "Mixed frame count (mixed)",
       log: "Log line count (log)",
       reject: "Parser reject count (reject)",
       frame: "Accepted frame count (frame)",
+      frames: "Accepted frame count (frames)",
       ...commonFields
     },
     severity: countersSeverity(["reject", "err", "fail"])

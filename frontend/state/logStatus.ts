@@ -54,6 +54,69 @@ function parseLogRow(row: LogRow): StatusItem {
       details: labelDetails(details, schema?.fieldLabels ?? {}, "Legacy/unknown field", schema?.fieldFormatters)
     };
   }
+  if (tag === "RACK" && (details.cmd === "RECOVER" || details.cmd === "RESTART" || details.cmd === "ROWS")) {
+    return buildStatusItemFromSchema(
+      row,
+      tag,
+      {
+        category: "Firmware",
+        title: `${String(details.cmd)} command accepted`,
+        explanation: "Firmware accepted the deferred command and will emit a terminal event at completion.",
+        fieldLabels: {
+          cmd: "Command (cmd)",
+          id: "Request ID (id)",
+          level: "Recovery level (level)",
+          state: "Transaction state (state)"
+        },
+        severity: "ok"
+      },
+      details
+    );
+  }
+  if (tag === "RAPP" && (details.cmd === "RECOVER" || details.cmd === "RESTART")) {
+    return buildStatusItemFromSchema(
+      row,
+      tag,
+      {
+        category: "Firmware",
+        title: `${String(details.cmd)} command completed`,
+        explanation: "Firmware completed or transitioned the deferred recovery/restart transaction.",
+        fieldLabels: {
+          cmd: "Command (cmd)",
+          id: "Request ID (id)",
+          level: "Recovery level (level)",
+          kind: "Restart kind (kind)",
+          state: "Transaction state (state)",
+          reason: "Reason (reason)",
+          err: "Firmware error (err)"
+        },
+        severity: "info"
+      },
+      details
+    );
+  }
+  if (tag === "RERR" && (details.cmd === "RECOVER" || details.cmd === "RESTART" || details.cmd === "ROWS")) {
+    return buildStatusItemFromSchema(
+      row,
+      tag,
+      {
+        category: "Firmware",
+        title: `${String(details.cmd)} command failed`,
+        explanation: "Firmware rejected or failed the command.",
+        fieldLabels: {
+          cmd: "Command (cmd)",
+          id: "Request ID (id)",
+          level: "Recovery level (level)",
+          state: "Transaction state (state)",
+          reason: "Reason (reason)",
+          err: "Firmware error (err)",
+          restartRequired: "Restart required (restartRequired)"
+        },
+        severity: "error"
+      },
+      details
+    );
+  }
   if (tag === "RAPP" && (details.source === "external" || "avdd" in details || "avss" in details)) {
     return buildStatusItemFromSchema(
       row,

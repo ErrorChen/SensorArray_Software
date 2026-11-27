@@ -223,6 +223,38 @@ describe("log status parser", () => {
     expect(items.some((item) => item.title === "Measurement mode failed" && item.severity === "error")).toBe(true);
     expect(items.some((item) => item.title === "Battery command completed")).toBe(true);
   });
+
+  it("parses PROTO capabilities without misclassifying adcCrc=crc8 as a parser warning", () => {
+    const items = parseLogStatusRows([
+      logRow(
+        "PROTO",
+        "PROTO,version=2,wires=ascii,ctrlMax=512,dataMax=2304,channels=CTRL/DATA/LOG/LIFECYCLE,caps=config_identity_v1/caps2_v1,legacyGen=tag_domain,railMonitor=unavailable,adcCrc=crc8",
+        "info"
+      ),
+      logRow("MFAULT", "MFAULT,mode=VOLT,seq=564,err=0x106,state=DEGRADED,route=SAFE_REQUESTED", "error"),
+      logRow(
+        "RAIL_UNAVAILABLE",
+        "RAIL_UNAVAILABLE,seq=564,capability=unavailable,reason=no_analog_isolation,action=external_calibration_required",
+        "warning"
+      )
+    ]);
+    const proto = items.find((item) => item.title === "Firmware protocol capabilities");
+    expect(proto).toBeDefined();
+    expect(proto?.category).toBe("Protocol");
+    expect(proto?.severity).toBe("info");
+    expect(proto?.details["ADC CRC mode (adcCrc)"]).toBe("crc8");
+    expect(proto?.details["Rail monitor capability (railMonitor)"]).toBe("unavailable");
+    expect(items.some((item) => item.title === "Parser issue")).toBe(false);
+
+    const mfault = items.find((item) => item.title === "Measurement runtime fault");
+    expect(mfault?.details["Active mode (mode)"]).toBe("VOLT");
+    expect(mfault?.details["Frame sequence (seq)"]).toBe(564);
+    expect(mfault?.details["Route state (route)"]).toBe("SAFE_REQUESTED");
+    expect(mfault?.details["Legacy/unknown field (mode)"]).toBeUndefined();
+
+    const railUnavailable = items.find((item) => item.title === "Isolated rail monitor unavailable");
+    expect(railUnavailable?.severity).toBe("warn");
+  });
 });
 
 function snapshot(unit: "pF" | "%"): BackendSnapshotPayload {

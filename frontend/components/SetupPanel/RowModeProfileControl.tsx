@@ -61,8 +61,32 @@ export function RowModeProfileControl({ client, snapshot, setupProfile, onSetupP
       acquisition: { ...setupProfile.acquisition, rowModes: modes }
     });
     try {
-      // One request maps to one ROWMODES=<8 chars> firmware transaction.
-      const response = await client.setRowModes({ modes });
+      const railMonitorUnavailable = snapshot?.device?.protocol?.railMonitorCapability === "unavailable";
+      const externalRailActive = Boolean(
+        snapshot?.measurement?.rail?.configured ||
+          (snapshot?.measurement?.railTelemetry?.source === "external" &&
+            snapshot?.measurement?.railTelemetry?.valid)
+      );
+      const avddV = setupProfile.voltageRail.measuredAvddV;
+      const avssV = setupProfile.voltageRail.measuredAvssV;
+      const canAttachExternalRail =
+        railMonitorUnavailable &&
+        modes.includes("VOLT") &&
+        !externalRailActive &&
+        typeof avddV === "number" &&
+        Number.isFinite(avddV) &&
+        typeof avssV === "number" &&
+        Number.isFinite(avssV) &&
+        avddV > 0 &&
+        avssV < 0 &&
+        avddV - avssV >= 3.5 &&
+        avddV - avssV <= 6.0;
+      // One request maps to one ROWMODES=<8 chars> firmware transaction (prefixed with RAILCFG if needed).
+      const response = await client.setRowModes(
+        canAttachExternalRail
+          ? { modes, measuredAvddV: avddV, measuredAvssV: avssV }
+          : { modes }
+      );
       if (response.ok === false) {
         throw new Error(response.error || "Firmware rejected the row-mode profile");
       }

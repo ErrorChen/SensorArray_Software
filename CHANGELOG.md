@@ -5,6 +5,37 @@ All notable architectural, protocol, desktop UI, and verification milestones of 
 
 ---
 
+## [v2.1.1] — 2026-11-27 — Capability-Aware `RAILCFG`, `PROTO` Log Classifier Fix & 10-Minute Hardware Stability / 能力感知外部轨校准、日志分类修复与 10 分钟实机稳定性验证
+
+### English Summary
+
+1. **Capability-Aware `railMonitor=unavailable` & External `RAILCFG` Workflow**
+   - `BackendRuntime` (`backend/sensorarray_backend/core/runtime.py`) and `CommandService` (`backend/sensorarray_app/services/command_service.py`) now inspect `PROTO`'s `railMonitorCapability`. When `railMonitor=unavailable` and external AVDD/AVSS values are provided or saved, `POST /api/measurement/mode` (`VOLT`) and `POST /api/measurement/row-modes` (containing `VOLT`) automatically chain `RAILCFG` (`RACK` → `RAPP`) before dispatching `MODE=VOLT` or `ROWMODES=...`; when no external values are supplied, they send `MODE=VOLT` / `ROWMODES` directly so firmware reuses its last valid `RES` monitor rail.
+   - `baseline_and_frames.py` and `CommandService.observe_rail_telemetry()` now preserve `source="external"` across incoming `V`/`R` frames and `ARL` snapshots instead of overwriting it with `"internal_monitor"`, and surface readable ESP-IDF error names (e.g., `0x106 (ESP_ERR_NOT_SUPPORTED)`).
+   - `MeasurementModeControl.tsx` reveals optional `Measured AVDD/AVSS to GND (V)` inputs and `Apply rail calibration` (`POST /api/measurement/rail`) exclusively when `railMonitorCapability === "unavailable"`, plus actionable `0x106` guidance while keeping internal-monitor boards read-only.
+
+2. **Log Schema & Status Classifier Fixes**
+   - Added `PROTO`, `RAIL_UNAVAILABLE`, `RAIL_REFRESH`, and `RAIL` schemas and expanded `MFAULT`, `ARL`, and `PROTO50` (`frames`, `mixed`) field labels in `frontend/state/logSchema.ts` and `backend/sensorarray_app/protocol/log_tags_and_fields.py`.
+   - Eliminated the false-positive `WARN / Parser issue` triggered by `PROTO`'s `adcCrc=crc8` field matching the `"crc"` fallback rule, and disambiguated `RACK`/`RAPP`/`RERR` for `RECOVER`/`RESTART`/`ROWS` in `frontend/state/logStatus.ts`.
+
+3. **Verification**
+   - Verified with Python `pytest` (`365 passed`), Vitest (`14 files, 87 tests passed`), TypeScript `typecheck` & production Electron/Vite `build`, Playwright Electron GUI E2E (`22/22 passed`), and a **10-minute (`623.2 s`) live Electron GUI stability run** on `/dev/ttyACM0` covering `ROWS=1/8 × CAP/RES/VOLT` (0 faults, 0 unexpected reboots, 521/521 valid battery samples at `4.074–4.077 V`).
+
+### 中文迭代摘要
+
+1. **能力感知外部供电轨校准（`railMonitor=unavailable`）与 `source=external` 保持**
+   - 后端结合 `PROTO` 中的 `railMonitorCapability` 决定轨校准策略：当硬件声明 `railMonitor=unavailable` 且用户传入或已配置实测 `AVDD`/`AVSS` 时，切 `VOLT` 或含 `VOLT` 的 `ROWMODES` 会自动先串联 `RAILCFG`（等待 `RACK`/`RAPP`）再下发目标模式；未配置外部轨时直接下发命令沿用固件最近一次 `RES` 有效轨。
+   - 修复了接收 `V`/`R` 数据帧时将 `RailTelemetry.source` 硬编码覆盖为 `internal_monitor` 的问题，新增 `ARL` 外部校准状态回填，并在 `DEGRADED`/`SAFE` 错误提示中附带 ESP-IDF 错误码说明（如 `0x106 (ESP_ERR_NOT_SUPPORTED)`）。
+   - 前端 `MeasurementModeControl` 仅在检测到 `railMonitor=unavailable` 时按需展示外置 `AVDD`/`AVSS` 输入框、`Apply rail calibration` 按钮及 `0x106` 排障提示，其余硬件仍保持只读遥测界面。
+
+2. **协议日志与 Status 分类器修复**
+   - 在 `logSchema.ts`、`logStatus.ts` 与 `log_tags_and_fields.py` 补全 `PROTO`、`RAIL_UNAVAILABLE`、`RAIL_REFRESH`、`RAIL`、`MFAULT`、`ARL` 与 `PROTO50`（`frames`/`mixed`）字段定义，消除 `PROTO` 因包含 `adcCrc=crc8` 被误判为 `WARN Parser issue` 的问题，并区分 `RACK`/`RAPP`/`RERR` 中的 `RECOVER`/`RESTART`/`ROWS` 命令。
+
+3. **全面验证**
+   - 通过 `.venv/bin/pytest -q`（365 项）、`vitest`（14 文件 / 87 项）、`npm run typecheck && npm run build`、Playwright Electron E2E（22/22 项），以及真实硬件 `/dev/ttyACM0` 上的 **10 分钟（`623.2 s`）Electron GUI 稳定性实测**（`ROWS=1/8 × CAP/RES/VOLT` 全程 0 故障、0 异常重启、521/521 次周期与 `BATNOW` 电池采样均有效，电压 `4.074–4.077 V`）。
+
+---
+
 ## [v2.1.0] — 2026-11-26 — Protocol v2 (`5cc4d7d`), Authority Convergence & Transport Hardening / 协议 v2 适配、配置权威收敛与传输隔离修复
 
 ### English Summary

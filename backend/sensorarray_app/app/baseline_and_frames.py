@@ -131,6 +131,18 @@ class RuntimeBaselineAndFramesMixin:
                 if event.avddUv is not None and event.avssUv is not None
                 else None
             )
+            existing_rail = self.telemetry.railTelemetry
+            same_boot_rail = existing_rail is not None and (
+                existing_rail.bootId is None
+                or event.bootId is None
+                or existing_rail.bootId == event.bootId
+            )
+            if self.commands.railConfigured or (same_boot_rail and existing_rail.source == "external"):
+                rail_source = "external"
+            elif same_boot_rail and existing_rail.source:
+                rail_source = existing_rail.source
+            else:
+                rail_source = "internal_monitor"
             self.telemetry.update_rail(
                 RailTelemetry(
                     railSpanUv=rail_span_uv,
@@ -138,7 +150,7 @@ class RuntimeBaselineAndFramesMixin:
                     fresh=bool(event.railValid),
                     age=int(event.railAgeFrames),
                     ageMs=None,
-                    source="internal_monitor",
+                    source=rail_source,
                     reason="ok" if event.railValid else "rail_invalid",
                     timestamp=float(event.receivedTime),
                     rawFields=dict(event.rawFields),

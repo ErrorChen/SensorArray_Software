@@ -380,6 +380,7 @@ class SensorArrayRuntime(RuntimeLifecycleEventMixin, RuntimeBaselineAndFramesMix
             self.telemetry.update_battery(event)
         elif isinstance(event, RailTelemetry):
             self.telemetry.update_rail(event)
+            self.commands.observe_rail_telemetry(event)
         elif isinstance(event, (LogRecord, ParserErrorEvent)):
             self._handle_log_or_parser_error(event)
         elif isinstance(event, (CommandAccepted, CommandApplied, CommandTransactionEvent)):

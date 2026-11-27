@@ -265,11 +265,22 @@ ROWS, global MODE, row profile, and deprecated rail configuration are separate
 transaction types even if firmware records reuse an `RAPP` tag. Correlation
 uses typed event plus request ID and expected values, never the tag alone.
 
-## Rail telemetry and debug compatibility
+## Rail telemetry and capability-aware configuration
 
 Normal `MODE=VOLT` sends only `MODE=VOLT`; a profile containing VOLT sends only
-one `ROWMODES=...`. Neither production path sends or waits for `RAILCFG`.
-Firmware owns the automatic internal rail monitor.
+one `ROWMODES=...` whenever firmware owns internal rail monitoring or no
+external DMM calibration values are stored/supplied.
+
+When firmware advertises `railMonitor=unavailable` in `PROTO`:
+1. On boards without an isolated rail monitor, firmware holds the last valid
+   `RES` internal monitor rail across `VOLT` frames (using an estimated nominal
+   AVDD/AVSS split) or accepts an explicit external `RAILCFG=<AVDD_uV>,<AVSS_uV>`.
+2. If external AVDD/AVSS values are provided (or already configured in the UI
+   setup profile) and no active external rail is present on the current boot, the
+   backend automatically chains `RAILCFG` (waiting for `RACK`/`RAPP`) before
+   sending `MODE=VOLT` or `ROWMODES=...`.
+3. `POST /api/measurement/rail` remains available for explicit external
+   `RAILCFG` application outside `VOLT` mode.
 
 The host parses `ARL`/`RAIL` telemetry into a typed `RailTelemetry`:
 
@@ -277,14 +288,9 @@ The host parses `ARL`/`RAIL` telemetry into a typed `RailTelemetry`:
 railSpanUv, valid, fresh, age/ageMs, source, reason, timestamp
 ```
 
-The normal UI shows the analogue span `AVDD - AVSS` as read-only telemetry. It
-does not reinterpret that span as separate rails or present editable AVDD/AVSS
-fields.
-
-Legacy `RAILCFG`, `RACK`, rail `RAPP`, `RERR`, the `/api/measurement/rail`
-endpoint, parser support, and old setup-profile fields remain available for
-explicit debug/raw-command and replay compatibility. The endpoint is
-deprecated and is never invoked automatically by a normal measurement request.
+The normal UI shows the analogue span `AVDD - AVSS` as read-only telemetry, and
+only reveals optional external AVDD/AVSS `RAILCFG` inputs when firmware reports
+`railMonitor=unavailable`.
 
 ## Battery latest-attempt and last-good state
 

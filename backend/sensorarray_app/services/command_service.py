@@ -4,8 +4,13 @@ import itertools
 import time
 from typing import Any, Callable
 
-from sensorarray_app.domain.config_identity import ConfigurationSnapshotEvent, FirmwareConfigIdentity
+from sensorarray_app.domain.config_identity import (
+    ConfigurationSnapshotEvent,
+    FirmwareConfigIdentity,
+    describe_esp_error,
+)
 from sensorarray_app.domain.models import CommandAccepted, CommandApplied, CommandTransactionEvent
+from sensorarray_app.domain.status_models import RailTelemetry
 from sensorarray_app.services.command_handlers import CommandDomainHandlersMixin
 from sensorarray_app.services.command_records import (
     CommandLedgerMixin,
@@ -54,6 +59,7 @@ class CommandService(CommandLedgerMixin, CommandDomainHandlersMixin):
         self.measuredAvddV: float | None = None
         self.measuredAvssV: float | None = None
         self.desiredModeAfterRail: str | None = None
+        self.desiredRowModesAfterRail: tuple[str, ...] | None = None
         self.adsDiagnostics: dict[str, Any] = {
             "state": "idle",
             "requestId": None,
@@ -184,12 +190,22 @@ class CommandService(CommandLedgerMixin, CommandDomainHandlersMixin):
         avss_uv: int,
         sender: Callable[[str], None],
         desired_mode: str | None = None,
+        desired_row_modes: Any = None,
     ) -> CommandRecord:
+        if desired_mode and desired_row_modes is not None:
+            raise ValueError("Specify at most one post-rail transition target")
         if int(avdd_uv) <= 0 or int(avss_uv) >= 0:
             raise ValueError("RAILCFG requires positive AVDD and negative AVSS in integer microvolts")
         rail_span_uv = int(avdd_uv) - int(avss_uv)
         if not 3_500_000 <= rail_span_uv <= 6_000_000:
             raise ValueError("RAILCFG AVDD-AVSS span must be between 3.5 V and 6.0 V")
+        if desired_mode is not None or desired_row_modes is not None:
+            self.arbiter.ensure_single_writer(
+                "rail",
+                pending_mode=self.pendingMode,
+                pending_row_modes=self.pendingRowModes,
+                pending_rows=self.pendingRows,
+            )
         requested = {"avddUv": int(avdd_uv), "avssUv": int(avss_uv)}
         record = self._new_record("rail", f"RAILCFG={int(avdd_uv)},{int(avss_uv)}", requested)
         self.railConfigured = False
@@ -198,11 +214,37 @@ class CommandService(CommandLedgerMixin, CommandDomainHandlersMixin):
         self.measuredAvddV = int(avdd_uv) / 1_000_000.0
         self.measuredAvssV = int(avss_uv) / 1_000_000.0
         self.desiredModeAfterRail = _normalize_mode(desired_mode) if desired_mode else None
+        self.desiredRowModesAfterRail = (
+            _normalize_row_modes(desired_row_modes) if desired_row_modes is not None else None
+        )
         if self.desiredModeAfterRail:
             self.pendingMode = self.desiredModeAfterRail
             self.transitionState = "configuring_rail"
+            self.modeError = ""
+        if self.desiredRowModesAfterRail is not None:
+            self.pendingRowModes = self.desiredRowModesAfterRail
+            self.rowModeTransitionState = "configuring_rail"
+            self.rowModeError = ""
         self._send(record, sender)
         return record
+
+    def observe_rail_telemetry(self, event: RailTelemetry) -> None:
+        if (
+            self.bootId is not None
+            and event.bootId is not None
+            and int(event.bootId) != int(self.bootId)
+        ):
+            return
+        if event.source == "external" and bool(event.valid):
+            self.railConfigured = True
+            if self.railState not in {"requested", "accepted"}:
+                self.railState = "applied"
+            if event.avddUv is not None:
+                self.measuredAvddV = int(event.avddUv) / 1_000_000.0
+            if event.avssUv is not None:
+                self.measuredAvssV = int(event.avssUv) / 1_000_000.0
+        elif event.source in {"none", "internal_monitor"} and self.railState not in {"requested", "accepted"}:
+            self.railConfigured = False
 
     def record_action(self, command_type: str, command: str, requested_value: Any, sender: Callable[[str], None]) -> CommandRecord:
         record = self._new_record(command_type, command, requested_value)
@@ -312,14 +354,17 @@ class CommandService(CommandLedgerMixin, CommandDomainHandlersMixin):
                 self.modeError = ""
         elif authority.state in {"DEGRADED", "FAULT", "SAFE", "UNINITIALISED"} or authority.mode == "NONE":
             self.transitionState = "error"
-            err_hex = (
-                event.modeTerminal.errorHex
-                if event.modeTerminal.outcome == "rejected" and event.modeTerminal.errorCode != 0
-                else event.profileTerminal.errorHex
-                if event.profileTerminal.outcome == "rejected" and event.profileTerminal.errorCode != 0
-                else event.stateErrorHex
-            )
-            self.modeError = f"Device state={authority.state}, mode={authority.mode}, err={err_hex}"
+            if event.modeTerminal.outcome == "rejected" and event.modeTerminal.errorCode != 0:
+                err_code = event.modeTerminal.errorCode
+                err_hex = event.modeTerminal.errorHex
+            elif event.profileTerminal.outcome == "rejected" and event.profileTerminal.errorCode != 0:
+                err_code = event.profileTerminal.errorCode
+                err_hex = event.profileTerminal.errorHex
+            else:
+                err_code = event.stateError
+                err_hex = event.stateErrorHex
+            err_suffix = f" ({describe_esp_error(err_code)})" if err_code else ""
+            self.modeError = f"Device state={authority.state}, mode={authority.mode}, err={err_hex}{err_suffix}"
         else:
             self.transitionState = "applied" if self.transitionState == "applied" else "resync_confirmed"
             self.modeError = ""
@@ -511,6 +556,9 @@ class CommandService(CommandLedgerMixin, CommandDomainHandlersMixin):
             self.rowModeGeneration = None
             self.railConfigured = False
             self.railState = "unknown_after_reboot"
+            self.railRequestId = None
+            self.desiredModeAfterRail = None
+            self.desiredRowModesAfterRail = None
             self.expectedRestart = False
             self.expectedRestartRequestId = None
             self.expectedRestartCommandType = None

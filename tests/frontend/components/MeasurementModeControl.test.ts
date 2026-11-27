@@ -167,4 +167,36 @@ describe("MeasurementModeControl state", () => {
     expect(html).toContain("Device reported SAFE state (no active measurement mode)");
     expect(html).not.toContain('aria-pressed="true"');
   });
+
+  it("shows external rail calibration controls and 0x106 guidance when railMonitor is unavailable", () => {
+    const snapshot = createBackendSnapshot({ mode: "CAP" });
+    snapshot.device = {
+      bootId: 1,
+      bootCount: 1,
+      resetReason: "power_on",
+      ready: true,
+      stage: "ready",
+      lastError: null,
+      protocol: { version: 2, railMonitorCapability: "unavailable", adcCrc: "crc8" },
+      build: null,
+      lifecycleEvents: []
+    };
+    snapshot.measurement.deviceState = "DEGRADED";
+    snapshot.measurement.transitionState = "error";
+    snapshot.measurement.error = "Device state=DEGRADED, mode=NONE, err=0x106 (ESP_ERR_NOT_SUPPORTED)";
+    const html = renderToStaticMarkup(
+      createElement(MeasurementModeControl, {
+        client: {} as never,
+        snapshot,
+        setupProfile: defaultSetupProfile("."),
+        onSetupProfileChange: () => undefined,
+        onError: () => undefined
+      })
+    );
+    expect(html).toContain('data-testid="external-rail-calibration"');
+    expect(html).toContain("Measured AVDD to GND (V)");
+    expect(html).toContain("Measured AVSS to GND (V)");
+    expect(html).toContain("Apply rail calibration");
+    expect(html).toContain("Error 0x106 (ESP_ERR_NOT_SUPPORTED)");
+  });
 });

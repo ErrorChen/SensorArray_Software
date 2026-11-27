@@ -24,6 +24,8 @@ class VoltageRailRequest(BaseModel):
 
 class RowModesRequest(BaseModel):
     modes: list[str]
+    measuredAvddV: float | None = None
+    measuredAvssV: float | None = None
 
 
 @router.get("/mode")
@@ -50,7 +52,7 @@ def row_modes(runtime: BackendRuntime = Depends(get_runtime)) -> dict[str, Any]:
 @router.post("/row-modes")
 def set_row_modes(body: RowModesRequest, runtime: BackendRuntime = Depends(get_runtime)) -> dict[str, Any]:
     try:
-        return runtime.request_row_modes_api(body.modes)
+        return runtime.request_row_modes_api(body.modes, body.measuredAvddV, body.measuredAvssV)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -60,7 +62,7 @@ def configure_voltage_rail(
     body: VoltageRailRequest,
     runtime: BackendRuntime = Depends(get_runtime),
 ) -> dict[str, Any]:
-    """Deprecated debug-only RAILCFG endpoint retained for old tooling."""
+    """Configure external RAILCFG AVDD/AVSS values (used when firmware reports railMonitor=unavailable)."""
     try:
         return runtime.configure_voltage_rail(body.measuredAvddV, body.measuredAvssV)
     except Exception as exc:

@@ -319,6 +319,11 @@ class CommandDomainHandlersMixin:
                 self.modeError = str(event.error or "rail configuration failed")
                 self.pendingMode = None
                 self.desiredModeAfterRail = None
+            if self.desiredRowModesAfterRail is not None:
+                self.rowModeTransitionState = "error"
+                self.rowModeError = str(event.error or "rail configuration failed")
+                self.pendingRowModes = None
+                self.desiredRowModesAfterRail = None
             return False
         return False
 

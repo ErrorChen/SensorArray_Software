@@ -58,6 +58,8 @@ export type RailTelemetry = {
   source: string;
   reason: string;
   timestamp: number | null;
+  avddUv?: number | null;
+  avssUv?: number | null;
 };
 
 export type RowModeProfileSnapshot = {
@@ -383,6 +385,18 @@ export type TransportLifecycleSnapshot = {
   error: string;
 };
 
+export type ProtocolSnapshot = {
+  version?: number | string;
+  wires?: string;
+  railMonitorCapability?: string;
+  adcCrc?: string;
+  supportsConfigIdentity?: boolean;
+  supportsConfigQuery?: boolean;
+  supportsSession64?: boolean;
+  supportsCaps2?: boolean;
+  [key: string]: unknown;
+};
+
 export type DeviceLifecycleSnapshot = {
   bootId: number | null;
   bootCount: number | null;
@@ -394,7 +408,7 @@ export type DeviceLifecycleSnapshot = {
   ready: boolean | null;
   stage: string | null;
   lastError: string | null;
-  protocol: Record<string, unknown> | null;
+  protocol: ProtocolSnapshot | null;
   build: Record<string, unknown> | null;
   configAuthority?: ConfigAuthoritySnapshot | null;
   lifecycleEvents: Array<Record<string, unknown>>;
@@ -603,8 +617,8 @@ export type RowsResponse = {
 
 export type MeasurementModeRequest = {
   mode: MeasurementMode;
-  measuredAvddV?: number;
-  measuredAvssV?: number;
+  measuredAvddV?: number | null;
+  measuredAvssV?: number | null;
 };
 
 export type MeasurementModeResponse = {
@@ -613,8 +627,21 @@ export type MeasurementModeResponse = {
   error?: string;
 };
 
+export type VoltageRailRequest = {
+  measuredAvddV: number;
+  measuredAvssV: number;
+};
+
+export type VoltageRailResponse = {
+  ok: boolean;
+  measurement?: MeasurementSnapshot;
+  error?: string;
+};
+
 export type RowModesRequest = {
   modes: RowMeasurementMode[];
+  measuredAvddV?: number | null;
+  measuredAvssV?: number | null;
 };
 
 export type RowModesResponse = {

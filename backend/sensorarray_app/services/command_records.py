@@ -121,6 +121,9 @@ class CommandLedgerMixin:
                 if self.desiredModeAfterRail:
                     self.transitionState = "outcome_unknown"
                     self.modeError = "Timed out observing RAPP; firmware outcome is unknown"
+                if self.desiredRowModesAfterRail is not None:
+                    self.rowModeTransitionState = "outcome_unknown"
+                    self.rowModeError = "Timed out observing RAPP; firmware outcome is unknown"
         if (
             self.pendingMode is not None
             and self.modePendingSince is not None

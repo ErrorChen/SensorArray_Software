@@ -394,3 +394,98 @@ def test_rows_and_ads_check_ignore_nonmatching_request_ids() -> None:
     )
     assert service.adsDiagnostics["state"] == "completed"
     assert service.adsDiagnostics["statistics"]["fresh"] == "100"
+
+
+def test_rail_monitor_unavailable_chains_railcfg_before_volt_when_external_rails_supplied() -> None:
+    runtime = BackendRuntime(AppConfiguration())
+    transport = _CommandTransport()
+    runtime.transport.current = transport
+    runtime.transport.status.update({"transport": "serial", "state": "STREAMING", "sessionGeneration": 0})
+    _dispatch_log(
+        runtime,
+        "PROTO,version=2,wires=ascii,ctrlMax=512,dataMax=2304,channels=CTRL/DATA/LOG/LIFECYCLE,"
+        "caps=config_identity_v1/config_query_v1,legacyGen=tag_domain,railMonitor=unavailable,adcCrc=crc8",
+    )
+
+    runtime.request_measurement_mode_api("VOLT", measured_avdd_v=3.3, measured_avss_v=-1.8)
+    assert transport.commands == ["RAILCFG=3300000,-1800000"]
+    assert runtime.commands.transitionState == "configuring_rail"
+    assert runtime.commands.pendingMode == "VOLT"
+
+    _dispatch_log(runtime, "RACK,id=51,avdd=3300000,avss=-1800000,source=external,state=accepted")
+    _dispatch_log(runtime, "RAPP,id=51,gen=2,seq=8,avdd=3300000,avss=-1800000,source=external,state=applied")
+    assert transport.commands == ["RAILCFG=3300000,-1800000", "MODE=VOLT"]
+    assert runtime.commands.railConfigured is True
+    assert runtime.commands.transitionState == "requested"
+
+    _dispatch_log(runtime, "MACK,id=52,old=CAP,new=VOLT,state=accepted")
+    _dispatch_log(runtime, "MAPP,id=52,gen=3,old=CAP,new=VOLT,seq=9,state=applied,transitionUs=400")
+    assert runtime.commands.appliedMode == "VOLT"
+    assert runtime.commands.transitionState == "applied"
+
+
+def test_rail_monitor_unavailable_allows_direct_volt_without_external_rail_values() -> None:
+    runtime = BackendRuntime(AppConfiguration())
+    transport = _CommandTransport()
+    runtime.transport.current = transport
+    runtime.transport.status.update({"transport": "serial", "state": "STREAMING", "sessionGeneration": 0})
+    _dispatch_log(
+        runtime,
+        "PROTO,version=2,wires=ascii,ctrlMax=512,dataMax=2304,channels=CTRL/DATA/LOG/LIFECYCLE,"
+        "caps=config_identity_v1/config_query_v1,legacyGen=tag_domain,railMonitor=unavailable,adcCrc=crc8",
+    )
+
+    runtime.request_measurement_mode_api("VOLT")
+    assert transport.commands == ["MODE=VOLT"]
+    assert runtime.commands.transitionState == "requested"
+
+
+def test_rail_monitor_unavailable_chains_railcfg_before_row_modes_with_volt() -> None:
+    runtime = BackendRuntime(AppConfiguration())
+    transport = _CommandTransport()
+    runtime.transport.current = transport
+    runtime.transport.status.update({"transport": "serial", "state": "STREAMING", "sessionGeneration": 0})
+    _dispatch_log(
+        runtime,
+        "PROTO,version=2,wires=ascii,ctrlMax=512,dataMax=2304,channels=CTRL/DATA/LOG/LIFECYCLE,"
+        "caps=config_identity_v1/config_query_v1,legacyGen=tag_domain,railMonitor=unavailable,adcCrc=crc8",
+    )
+
+    target_modes = ["CAP", "CAP", "CAP", "CAP", "VOLT", "VOLT", "VOLT", "VOLT"]
+    runtime.request_row_modes_api(target_modes, measured_avdd_v=3.3, measured_avss_v=-1.8)
+    assert transport.commands == ["RAILCFG=3300000,-1800000"]
+    assert runtime.commands.rowModeTransitionState == "configuring_rail"
+
+    _dispatch_log(runtime, "RACK,id=61,avdd=3300000,avss=-1800000,source=external,state=accepted")
+    _dispatch_log(runtime, "RAPP,id=61,gen=2,seq=10,avdd=3300000,avss=-1800000,source=external,state=applied")
+    assert transport.commands == ["RAILCFG=3300000,-1800000", "ROWMODES=CCCCVVVV"]
+    assert runtime.commands.rowModeTransitionState == "requested"
+
+
+def test_external_rail_source_is_preserved_across_arl_and_measurement_frames() -> None:
+    runtime = BackendRuntime(AppConfiguration())
+    frame = _measurement_fixture("volt_rows2_mixed.txt")
+    boot_id = int(frame.bootId or 12)
+    runtime.commands.observe_boot(boot_id)
+    runtime.telemetry.observe_boot(boot_id)
+    _dispatch_log(
+        runtime,
+        "ARL,src=external,raw=0,mon=0,rail=5100000,avdd=3300000,avss=-1800000,"
+        "exp=5100000,err=0,rv=1,rs=ok,age=5,split=external_measured",
+    )
+    assert runtime.commands.railConfigured is True
+    assert runtime.commands.measuredAvddV == pytest.approx(3.3)
+    assert runtime.commands.measuredAvssV == pytest.approx(-1.8)
+
+    runtime._handle_event(
+        replace(
+            frame,
+            bootId=boot_id,
+            avddUv=3_300_000,
+            avssUv=-1_800_000,
+            railValid=True,
+            railAgeFrames=25,
+        )
+    )
+    assert runtime.telemetry.railTelemetry is not None
+    assert runtime.telemetry.railTelemetry.source == "external"

@@ -76,8 +76,8 @@ The Python suite must cover at least:
 - row-profile requested -> accepted -> applied state;
 - wrong-ID/profile RMAPP rejection, RMERR revert/error, and timeout;
 - data-frame observation never completing a pending MODE or ROWMODES request;
-- normal `MODE=VOLT` emitting no `RAILCFG`;
-- a VOLT-containing row profile emitting only `ROWMODES=...`.
+- normal `MODE=VOLT` emitting no `RAILCFG` when internal rail monitoring is supported or no external rails are supplied, and chaining `RAILCFG` → `MODE=VOLT` when `railMonitor=unavailable` with valid external rails;
+- a VOLT-containing row profile emitting only `ROWMODES=...` (or chaining `RAILCFG` → `ROWMODES=...` when `railMonitor=unavailable` with valid external rails);
 
 ### Frame parsers and stores
 
@@ -111,7 +111,7 @@ The Python suite must cover at least:
   fallback, invalid latest attempt preserving last-good voltage, next fresh
   update, and different-device reset;
 - old setup profiles and legacy voltage-rail fields remain loadable without an
-  automatic rail send.
+  automatic rail send when internal rail monitoring is active (`railMonitor != "unavailable"`).
 
 Keep an exact formatter-source fixture that feeds canonical bytes through the
 host parser and compares

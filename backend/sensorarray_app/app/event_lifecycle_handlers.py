@@ -428,12 +428,23 @@ class RuntimeLifecycleEventMixin:
         if result.get("railApplied") and self.commands.desiredModeAfterRail:
             desired_mode = self.commands.desiredModeAfterRail
             self.commands.desiredModeAfterRail = None
+            self.commands.pendingMode = None
             try:
                 self.commands.request_mode(desired_mode, self.transport.send_command)
                 self._host_log("Commands", "info", f"External rail applied; MODE={desired_mode} sent")
             except Exception as exc:
                 self.commands.transitionState = "error"
                 self.commands.modeError = str(exc)
+        elif result.get("railApplied") and self.commands.desiredRowModesAfterRail is not None:
+            desired_row_modes = self.commands.desiredRowModesAfterRail
+            self.commands.desiredRowModesAfterRail = None
+            self.commands.pendingRowModes = None
+            try:
+                self.commands.request_row_modes(desired_row_modes, self.transport.send_command)
+                self._host_log("Commands", "info", "External rail applied; ROWMODES sent")
+            except Exception as exc:
+                self.commands.rowModeTransitionState = "error"
+                self.commands.rowModeError = str(exc)
         if (
             result.get("refreshConfigAuthority")
             and self.synchronizer.protocol is not None
