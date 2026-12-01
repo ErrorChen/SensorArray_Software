@@ -9,6 +9,9 @@ import type {
 import electron from "electron";
 import fs from "node:fs";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 import type { BackendProcess } from "./backendProcess.js";
@@ -137,6 +140,23 @@ ipcMain.handle("dialog:chooseSessionExportPath", async (_event, defaultName: str
     return { ok: false, canceled: true };
   }
   return { ok: true, path: result.filePath };
+});
+ipcMain.handle("file:exportRecording", async () => {
+  if (!backend) return { ok: false, error: "Backend not ready" };
+  const chosen = await showSaveDialog({ title: "Export complete scientific recording", defaultPath: path.join(defaultSaveDirectory, "sensorarray-recording.zip"), filters: [{ name: "Scientific recording archive", extensions: ["zip"] }] });
+  if (chosen.canceled || !chosen.filePath) return { ok: false, canceled: true };
+  const target = chosen.filePath;
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  try {
+    const response = await fetch(`${backend.url}/api/export/recording`);
+    if (!response.ok || !response.body) throw new Error(await response.text());
+    await pipeline(Readable.fromWeb(response.body as import("node:stream/web").ReadableStream), fs.createWriteStream(temporary, { flags: "wx" }));
+    await fs.promises.rename(temporary, target);
+    return { ok: true, path: target };
+  } catch (error) {
+    await fs.promises.rm(temporary, { force: true });
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
 });
 ipcMain.handle("file:writeBinary", async (_event, filePath: string, data: ArrayBuffer | Uint8Array | string) => {
   try {

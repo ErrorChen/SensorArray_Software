@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import numpy as np
@@ -34,6 +35,42 @@ def _baseline_invalid_reason(reasons: list[str]) -> str:
 class RuntimeBaselineAndFramesMixin:
     """Handles frame gating, bounded ahead-of-authority staging, and baseline sessions."""
 
+    def record_display_operation(self, kind: str, **detail: object) -> None:
+        """Journal display transforms separately from immutable scientific frames."""
+        with self._lock:
+            snap = self.matrixStore.snapshot()
+            baseline = self.ui.baseline
+            baseline_state = None
+            if baseline is not None:
+                values = np.asarray(baseline.valuesPf).reshape(64)
+                valid = np.asarray(baseline.validMask).reshape(64)
+                baseline_state = {
+                    "valuesPf": [float(v) if np.isfinite(v) else None for v in values],
+                    "validMask": valid.tolist(),
+                    "startMonotonicNs": baseline.startMonotonicNs,
+                    "endMonotonicNs": baseline.endMonotonicNs,
+                }
+            event = {
+                "kind": kind,
+                "hostTimestampUtc": datetime.now(timezone.utc).isoformat(),
+                "hostMonotonicNs": time.monotonic_ns(),
+                "afterFrameSeq": snap.seq,
+                "connectionGeneration": snap.connectionGeneration,
+                "bootId": snap.bootId if snap.bootId is not None else self.commands.bootId,
+                "firmwareSession": snap.firmwareSession,
+                "configRevision": snap.configRevision,
+                "deviceTimestampUs": snap.timestampUs,
+                "boundarySeq": snap.boundarySeq,
+                "offsetsPf": self.user_offsets_array().reshape(8, 8).tolist(),
+                "circuitOffsetPf": float(self.ui.circuitOffsetPf),
+                "displayMode": self.ui.displayMode.value,
+                "voltageReference": self.ui.voltageReference,
+                "baseline": baseline_state,
+                **detail,
+            }
+            self.displayOperationEvents.append(event)
+            self.recorder.record_event(kind, event)
+
     def capture_baseline(self) -> None:
         snap = self.matrixStore.snapshot()
         has_cap_rows = any(mode == "CAP" for mode in snap.rowModes[: snap.activeRows])
@@ -54,7 +91,14 @@ class RuntimeBaselineAndFramesMixin:
         self._baseline_session = BaselineSession(
             sessionGeneration=snap.sessionGeneration,
             transport=self.transport.status.get("transport", "none"),
-            deviceId=self.transport.status.get("device", ""),
+            # The displayed USB path/BLE address is not the producer stable ID.
+            # Bind to the already accepted frame epoch instead.
+            deviceId="" if snap.ownerToken else self.transport.status.get("device", ""),
+            ownerToken=snap.ownerToken,
+            connectionGeneration=snap.connectionGeneration,
+            bootId=snap.bootId,
+            firmwareSession=snap.firmwareSession,
+            configRevision=snap.configRevision,
             activeRows=snap.activeRows,
             firmwareGeneration=baseline_generation,
             requestId=baseline_request_id,
@@ -89,6 +133,7 @@ class RuntimeBaselineAndFramesMixin:
             self.ui.pendingDisplayMode = None
             self.ui.baselineStatus = "Invalid"
             self.ui.baselineInvalidReason = reason
+            self.record_display_operation("BASELINE_INVALIDATED", reason=reason)
 
     def _handle_capacitance_frame(self, event: CapacitanceFrame) -> None:
         if self.matrixStore.add_capacitance(event):
@@ -346,10 +391,7 @@ class RuntimeBaselineAndFramesMixin:
         if frame.receivedMonotonicNs < session.startMonotonicNs or frame.receivedMonotonicNs >= session.endMonotonicNs:
             return False
         matches = (
-            frame.sessionGeneration == session.sessionGeneration
-            and frame.sourceTransport == session.transport
-            and (not session.deviceId or frame.deviceId == session.deviceId)
-            and frame.rows == session.activeRows
+            session.matches_epoch(frame)
             and frame.profileGeneration == session.firmwareGeneration
             and frame.profileRequestId == session.requestId
         )
@@ -415,6 +457,7 @@ class RuntimeBaselineAndFramesMixin:
             self.ui.baselineInvalidReason = reason
         self.ui.pendingDisplayMode = None
         self._baseline_session = None
+        self.record_display_operation("BASELINE_COMPLETE", validCells=valid_count, frameCount=result.frameCount, rejectedFrameCount=result.rejectedFrameCount, invalidReason=self.ui.baselineInvalidReason)
 
     def baseline_status_code(self) -> str:
         if self._baseline_session is not None:

@@ -333,7 +333,7 @@ export function App(): JSX.Element {
   async function handleExportSessionData(activeClient: BackendHttpClient): Promise<void> {
     try {
       setError(null);
-      const defaultName = `sensorarray-session-${timestampForFilename(new Date())}.h5`;
+      const defaultName = `sensorarray-history-${timestampForFilename(new Date())}.zip`;
       const chosen = await window.sensorarrayDesktop?.chooseSessionExportPath(defaultName);
       if (!chosen || chosen.canceled) {
         return;
@@ -361,8 +361,8 @@ export function App(): JSX.Element {
       if (!path) {
         return;
       }
-      await activeClient.importSession(path);
-      setNotice(`Imported session data: ${path}`);
+      const imported = await activeClient.importSession(path);
+      setNotice(`Imported session data: ${path} (${imported.frames ?? "?"} frames; ${imported.operationEvents ?? 0} events)`);
     } catch (importError) {
       setNotice(null);
       setError(importError instanceof Error ? importError.message : String(importError));

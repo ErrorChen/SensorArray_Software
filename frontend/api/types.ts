@@ -60,6 +60,8 @@ export type RailTelemetry = {
   timestamp: number | null;
   avddUv?: number | null;
   avssUv?: number | null;
+  bootId?: number | null;
+  firmwareSession?: string;
 };
 
 export type RowModeProfileSnapshot = {
@@ -435,6 +437,9 @@ export type RecordingSnapshot = {
   receivedFrames: number;
   writtenFrames: number;
   writtenEvents?: number;
+  eventQueueDepth?: number;
+  droppedEvents?: number;
+  eventError?: string;
   queueDepth: number;
   queueCapacity?: number;
   droppedFrames: number;
@@ -747,6 +752,7 @@ export type DesktopBridge = {
   onScreenshotResult: (callback: (result: DesktopActionResult) => void) => () => void;
   chooseSessionExportPath: (defaultName: string) => Promise<DesktopActionResult>;
   saveExportedSession: (defaultName: string, data: ArrayBuffer | Uint8Array | string) => Promise<DesktopActionResult>;
+  exportScientificRecording?: () => Promise<DesktopActionResult>;
   writeBinaryFile: (path: string, data: ArrayBuffer | Uint8Array | string) => Promise<DesktopActionResult>;
   saveSetupProfile: (defaultName: string, data: string) => Promise<DesktopActionResult>;
   captureScreenshot: () => Promise<DesktopActionResult>;

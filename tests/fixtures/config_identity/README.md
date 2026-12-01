@@ -10,3 +10,5 @@
 | res_extreme, mixed_extreme | 极值与最大宽度 metadata 的消息尺寸及实际 CRC。 / Check size bounds and real CRC at the encoding extremes. |
 
 [主机契约 / Host contract](../../../docs/integration/firmware_host_contract.md)
+
+The 2026-12-01 host recording/export and cold-start guard changes do not alter these golden wire fixtures. See the [joint hardware validation](../../../docs/joint-hardware-gui-validation-20261201.md) for separate physical evidence.

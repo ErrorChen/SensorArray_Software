@@ -55,7 +55,7 @@ def _export_mat(model: SessionModel) -> bytes:
         payload["current_matrix_pf"] = model.currentMatrix
         payload["frames_values_pf"] = arrays["frames_physical_values"]
     output = io.BytesIO()
-    savemat(output, payload)
+    savemat(output, payload, do_compression=True)
     return output.getvalue()
 
 
@@ -80,20 +80,22 @@ def _export_h5(model: SessionModel) -> bytes:
             if value.dtype.kind in {"U", "O"}:
                 dataset_name = name.removeprefix("frame_")
                 dataset_name = dataset_name.removeprefix("frames_")
-                str_array = np.asarray(
-                    ["" if item is None else str(item) for item in value.ravel()],
-                    dtype=object,
-                ).reshape(value.shape)
-                frames.create_dataset(dataset_name, data=str_array, dtype=string_dtype)
+                # Variable-length HDF5 strings live in an uncompressed heap.
+                # Store exact UTF-8 bytes at the actual maximum byte width;
+                # repeated identities/reasons then compress with their chunk.
+                encoded = [("" if item is None else str(item)).encode("utf-8") for item in value.ravel()]
+                width = max(1, max((len(item) for item in encoded), default=0))
+                str_array = np.asarray(encoded, dtype=f"S{width}").reshape(value.shape)
+                frames.create_dataset(dataset_name, data=str_array, compression="gzip", compression_opts=3, shuffle=True)
             elif name.startswith("frame_"):
-                frames.create_dataset(name.removeprefix("frame_"), data=value)
+                frames.create_dataset(name.removeprefix("frame_"), data=value, compression="gzip", compression_opts=3, shuffle=True)
             elif name.startswith("frames_"):
-                frames.create_dataset(name.removeprefix("frames_"), data=value)
+                frames.create_dataset(name.removeprefix("frames_"), data=value, compression="gzip", compression_opts=3, shuffle=True)
         offsets = handle.create_group("capacitance")
         offsets.create_dataset("offsets_pf", data=model.offsetsPf)
         if all(frame.mode == "CAP" for frame in model.frames):
-            current.create_dataset("matrix_pf", data=model.currentMatrix)
-            frames.create_dataset("values_pf", data=arrays["frames_physical_values"])
+            current["matrix_pf"] = current["matrix"]
+            frames["values_pf"] = frames["physical_values"]
         handle.create_dataset("events", data=np.asarray([_json_text(event) for event in model.events], dtype=object), dtype=string_dtype)
     return output.getvalue()
 

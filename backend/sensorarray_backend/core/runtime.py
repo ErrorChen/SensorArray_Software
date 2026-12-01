@@ -32,6 +32,7 @@ class BackendRuntime(
         self.wifiHost = WIFI_DEFAULT_HOST
         self.wifiFallbackHost = WIFI_DEFAULT_HOST
         self.replayPath: str | None = None
+        self._importedSessionActive = False
         self.replaySpeed = 1.0
         self.commandLineEnding = "lf"
         self.defaultSaveDirectory = str(Path.cwd())
@@ -76,6 +77,7 @@ class BackendRuntime(
     def connect_serial(self, port: str, baud: int = DEFAULT_SERIAL_BAUD, auto_reconnect: bool = True) -> None:
         if not str(port or "").strip():
             raise ValueError("serial port is required")
+        self._leave_imported_session()
         self.selectedMode = "serial"
         self.serialPort = str(port).strip()
         self.serialBaud = int(baud or DEFAULT_SERIAL_BAUD)
@@ -85,6 +87,7 @@ class BackendRuntime(
     def connect_ble(self, address: str, device_id: str = "", auto_reconnect: bool | None = None) -> None:
         if not str(address or "").strip():
             raise ValueError("BLE address is required")
+        self._leave_imported_session()
         self.selectedMode = "ble"
         self.bleAddress = str(address).strip()
         self.bleDeviceId = str(device_id or "")
@@ -95,6 +98,7 @@ class BackendRuntime(
     def connect_wifi(self, host: str) -> None:
         if not str(host or "").strip():
             raise ValueError("Wi-Fi host is required")
+        self._leave_imported_session()
         self.selectedMode = "wifi"
         self.wifiHost = str(host).strip()
         self.wifiFallbackHost = self.wifiHost
@@ -104,6 +108,7 @@ class BackendRuntime(
         replay_path = Path(path)
         if not replay_path.exists():
             raise FileNotFoundError(str(replay_path))
+        self._leave_imported_session()
         self.replayPath = str(replay_path)
         self.replaySpeed = max(0.01, float(speed or 1.0))
         self.selectedMode = "replay"
@@ -166,11 +171,27 @@ class BackendRuntime(
         rail = self.telemetry.railTelemetry
         if rail is None or rail.source != "external" or not rail.valid:
             return False
-        return (
-            self.commands.bootId is None
-            or rail.bootId is None
-            or int(rail.bootId) == int(self.commands.bootId)
+        return self._has_current_boot_measured_rail()
+
+    def _has_current_boot_measured_rail(self) -> bool:
+        rail = self.telemetry.railTelemetry
+        authority = self.commands.currentAuthority
+        return bool(
+            rail is not None and rail.valid and authority is not None and authority.known
+            and rail.firmwareSession and rail.firmwareSession == authority.sessionId
+            and rail.bootId is not None and rail.bootId == authority.bootId
+            and rail.avddUv is not None and rail.avddUv > 0
+            and rail.avssUv is not None and rail.avssUv < 0
+            and 3_500_000 <= rail.avddUv - rail.avssUv <= 6_000_000
         )
+
+    def _require_current_boot_rail(self) -> None:
+        if not self._has_current_boot_measured_rail():
+            raise ValueError(
+                "VOLT requires current-boot rail calibration on this board. "
+                "Select RES to intentionally excite the matrix and wait for a valid rail measurement, "
+                "or explicitly apply measured AVDD/AVSS. No mode command was sent."
+            )
 
     def _resolve_external_rail_uv(
         self,
@@ -179,8 +200,6 @@ class BackendRuntime(
     ) -> tuple[float, float, int, int] | None:
         if measured_avdd_v is not None and measured_avss_v is not None:
             raw_avdd, raw_avss = measured_avdd_v, measured_avss_v
-        elif measured_avdd_v is None and measured_avss_v is None and self.measuredAvddV is not None and self.measuredAvssV is not None:
-            raw_avdd, raw_avss = self.measuredAvddV, self.measuredAvssV
         else:
             return None
         avdd_v = _finite_float(raw_avdd, "measuredAvddV")
@@ -200,7 +219,7 @@ class BackendRuntime(
             self._rail_monitor_unavailable()
             and normalized == "VOLT"
             and not self._has_active_external_rail()
-            and self.commands.appliedMode != "VOLT"
+            and not self._has_current_boot_measured_rail()
         ):
             resolved = self._resolve_external_rail_uv(measured_avdd_v, measured_avss_v)
             if resolved is not None:
@@ -220,8 +239,8 @@ class BackendRuntime(
                 )
                 self.preferredMeasurementMode = normalized
                 return {"ok": True, "measurement": self.commands.measurement_snapshot()}
-        # When firmware has an isolated internal monitor (or no external rail was
-        # supplied), MODE=<target> goes straight through and legacy rail args are ignored.
+            self._require_current_boot_rail()
+        # An isolated monitor or a verified current-boot measurement admits MODE directly.
         super().request_measurement_mode(normalized)
         self.preferredMeasurementMode = normalized
         return {"ok": True, "measurement": self.commands.measurement_snapshot()}
@@ -238,7 +257,7 @@ class BackendRuntime(
             self._rail_monitor_unavailable()
             and "VOLT" in normalized
             and not self._has_active_external_rail()
-            and self.commands.appliedMode != "VOLT"
+            and not self._has_current_boot_measured_rail()
         ):
             resolved = self._resolve_external_rail_uv(measured_avdd_v, measured_avss_v)
             if resolved is not None:
@@ -262,6 +281,7 @@ class BackendRuntime(
                     "modes": list(normalized),
                     "measurement": self.commands.measurement_snapshot(),
                 }
+            self._require_current_boot_rail()
         super().request_row_modes(normalized)
         self.preferredRowModes = normalized
         return {
@@ -388,16 +408,18 @@ class BackendRuntime(
                 "reason": "USB stream is DEBUG and only a subset of physical frames is received.",
                 "actions": ["switch_to_full", "record_reduced_stream", "cancel"],
             }
-        status = self.recorder.start(
-            directory,
-            {
-                "appVersion": APP_VERSION,
-                "device": self.transport.status.get("device", ""),
-                "transport": self.transport.status.get("transport", "none"),
-                "bootId": self.commands.bootId,
-                "configuredRowProfile": list(self.commands.appliedRowModes),
-            },
-        )
+        with self._lock:
+            status = self.recorder.start(
+                directory,
+                {
+                    "appVersion": APP_VERSION,
+                    "device": self.transport.status.get("device", ""),
+                    "transport": self.transport.status.get("transport", "none"),
+                    "bootId": self.commands.bootId,
+                    "configuredRowProfile": list(self.commands.appliedRowModes),
+                },
+            )
+            self.record_display_operation("DISPLAY_STATE_AT_RECORDING_START")
         self._host_log("Recording", "info", f"Scientific recording started: {status['directory']}")
         return {"ok": True, "recording": status}
 

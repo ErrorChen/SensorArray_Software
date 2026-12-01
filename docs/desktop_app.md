@@ -141,12 +141,13 @@ source: internal monitor
 When firmware advertises `railMonitor=unavailable` in `PROTO`, the panel also
 reveals optional `Measured AVDD to GND (V)` / `Measured AVSS to GND (V)`
 inputs and an **Apply rail calibration** action (`POST /api/measurement/rail`,
-available outside `VOLT` mode). When valid external values are entered or
-stored in the setup profile and no active external rail is present yet on the
-current boot, requesting `VOLT` or a `VOLT`-containing row profile
-automatically chains `RAILCFG` (`RACK` → `RAPP`) before sending `MODE=VOLT` or
-`ROWMODES=...`; otherwise the host sends `MODE=VOLT` / `ROWMODES` directly so
-firmware reuses its last valid `RES` monitor rail.
+available outside `VOLT` mode). On a non-isolated board, a VOLT request or
+VOLT-containing profile is blocked unless current-session/current-boot rail
+evidence is valid, or external rails have been explicitly applied. The
+**Calibrate via RES** action requires confirmation because it intentionally
+excites the matrix. Saved DMM values are not automatically applied on reboot.
+Explicit paired external values in an API request may chain `RAILCFG`
+(`RACK` → `RAPP`) before the requested mode/profile.
 
 A stale value keeps the span and displays its age. Missing/invalid telemetry is
 shown as **Rail unavailable** with the reported reason, and `0x106` errors
@@ -198,3 +199,7 @@ Replay still does not prove that firmware emitted M/MR/K bytes or delivered
 `MAPP`/`RMAPP` on BLE `FF30`. Exact source compatibility targets firmware
 `8045e9e9ec9599533c52c15dfcb6002f79fd15f1`; real BLE observations are
 reported separately from Replay PASS.
+
+## Recording and data exchange
+
+Use Advanced → Start lossless recording / Stop & finalise → Export complete recording (ZIP) for full acquisitions. File → Export Current Session Data is bounded history. The measurement stream and operation journal are independent; diagnostics remain in Raw Log. See [formats and zero reconstruction](scientific-recording-and-export.md) and [joint GUI acceptance](joint-hardware-gui-validation-20261201.md).

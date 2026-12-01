@@ -10,3 +10,5 @@ These packets mirror the production formatter in firmware commit
 The CRC32 covers each header, D and P line including its LF and excludes K.
 Keep these fixtures local to the desktop repository so its normal test suite
 does not depend on a sibling firmware checkout or network access.
+
+The 2026-12-01 host recording/export and cold-start guard changes do not alter these golden wire fixtures. See the [joint hardware validation](../../../docs/joint-hardware-gui-validation-20261201.md) for separate physical evidence.

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import type { BackendHttpClient } from "../../api/httpClient";
 import type { BackendSnapshotPayload, MeasurementMode, RailTelemetry, SetupProfile } from "../../api/types";
-import { appliedMeasurementMode, isTransitionPending, transitionDescription } from "../../state/measurement";
+import { appliedMeasurementMode, hasCurrentBootVoltageRail, isTransitionPending, transitionDescription } from "../../state/measurement";
 
 type Props = {
   client: BackendHttpClient | null;
@@ -75,6 +75,8 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
     parsedAvssV < 0 &&
     parsedAvddV - parsedAvssV >= 3.5 &&
     parsedAvddV - parsedAvssV <= 6.0;
+  const railReady = hasCurrentBootVoltageRail(snapshot);
+  const coldRail = railMonitorUnavailable && !railReady;
   const inAppliedVolt = !isNoActiveMode && !isMixedActive && view.appliedMode === "VOLT";
 
   function updateRailDraft(nextAvdd: string, nextAvss: string): void {
@@ -119,6 +121,10 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
     if (!client || view.busy || requestingMode || applyingRail) {
       return;
     }
+    if (mode === "VOLT" && coldRail) {
+      setLocalError("Voltage rail is not calibrated for this boot. Select Calibrate via RES only if excitation is permitted, or apply freshly measured external rails.");
+      return;
+    }
     setLocalError("");
     onSetupProfileChange({
       ...setupProfile,
@@ -130,18 +136,7 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
     });
     setRequestingMode(mode);
     try {
-      const canAttachExternalRail =
-        railMonitorUnavailable &&
-        mode === "VOLT" &&
-        !externalRailActive &&
-        railDraftValid &&
-        parsedAvddV !== null &&
-        parsedAvssV !== null;
-      const response = await client.setMeasurementMode(
-        canAttachExternalRail
-          ? { mode, measuredAvddV: parsedAvddV, measuredAvssV: parsedAvssV }
-          : { mode }
-      );
+      const response = await client.setMeasurementMode({ mode });
       if (response.ok === false) {
         throw new Error(response.error || `Firmware rejected ${mode} mode`);
       }
@@ -203,10 +198,19 @@ export function MeasurementModeControl({ client, snapshot, setupProfile, onSetup
           <div className="modeOnlyNotice">
             {externalRailActive
               ? "External RAILCFG calibration is active."
-              : railTelemetry?.valid
+              : railReady
                 ? "Board has no isolated rail monitor; VOLT reuses the last RES monitor span, or apply external AVDD/AVSS below for higher accuracy."
                 : "Board has no isolated rail monitor (railMonitor=unavailable). Run RES once or apply measured AVDD/AVSS (RAILCFG) before entering VOLT."}
           </div>
+          {coldRail ? (
+            <div className="modeOnlyNotice" data-testid="cold-rail-guidance">
+              Rail calibration was deferred at boot to avoid energising the passive matrix. RES actively excites the connected sensors; only proceed when permitted.
+              <button disabled={!client || view.busy || applyingRail || requestingMode !== null} onClick={() => {
+                if (window.confirm("Calibrate in RES? This intentionally applies excitation to the connected sensor matrix. Continue only if the sensors permit it.")) void requestMode("RES");
+              }}>Calibrate via RES</button>
+              <div>After a valid same-boot rail measurement appears, select VOLT or apply the desired row profile.</div>
+            </div>
+          ) : null}
           <div className="railInputRow">
             <label>
               <span>Measured AVDD to GND (V)</span>

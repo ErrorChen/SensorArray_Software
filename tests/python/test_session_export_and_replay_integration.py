@@ -241,3 +241,19 @@ def test_cap_session_rebuild_preserves_primary_stale_secondary_fresh() -> None:
     snapshot = store.snapshot()
     assert snapshot.fresh[0, :4].tolist() == [False] * 4
     assert snapshot.fresh[0, 4:].tolist() == [True] * 4
+
+
+def test_static_imports_replace_history_and_leave_live_epoch_clean(tmp_path):
+    source = BackendRuntime(AppConfiguration())
+    source._handle_event(_measurement_fixture("volt_rows2_mixed.txt"))
+    data, _, _ = source.export_session_file("zip")
+    path = tmp_path / "one.zip"
+    path.write_bytes(data)
+    replayer = BackendRuntime(AppConfiguration())
+    replayer.import_session_file(str(path))
+    assert len(replayer.export_session_payload()["historyFrames"]) == 1
+    replayer.import_session_file(str(path))
+    assert len(replayer.export_session_payload()["historyFrames"]) == 1
+    replayer._leave_imported_session()
+    assert len(replayer.matrixStore.history.ordered_indices()) == 0
+    assert not replayer.displayOperationEvents

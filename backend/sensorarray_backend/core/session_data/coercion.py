@@ -282,7 +282,10 @@ def _optional_int(value: Any) -> int | None:
         text = str(value).strip()
         if not text:
             return None
-        return int(text, 0)
+        try:
+            return int(text, 10)
+        except ValueError:
+            return int(text, 0)
     except (TypeError, ValueError):
         try:
             parsed = float(value)
@@ -306,10 +309,8 @@ def _optional_string(value: Any) -> str | None:
 
 
 def _int_value(value: Any, default: int) -> int:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return default
+    parsed = _optional_int(value)
+    return default if parsed is None else parsed
 
 
 def _float_value(value: Any, default: float) -> float:

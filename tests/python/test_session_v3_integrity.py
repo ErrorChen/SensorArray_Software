@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import zipfile
 from pathlib import Path
 
@@ -294,27 +295,17 @@ def test_v2_missing_acquisition_and_freshness_migrate_to_unknown_not_valid_copy(
     assert not frame.acquired_values().any()
 
 
-def test_zip_bundle_wide_tables_split_mixed_domains_and_keep_one_frame_per_row():
+def test_zip_bundle_compact_one_frame_one_row_and_separate_events():
     frame = _session_frame("MIXED", rows=8, seq=4)
     data, media_type, extension = export_session_bytes(_payload([frame]), "zip")
     assert (media_type, extension) == ("application/zip", "zip")
     with zipfile.ZipFile(io.BytesIO(data), "r") as archive:
-        expected_names = {
-            "metadata.csv", "frame_metadata.csv", "cap_wide.csv", "volt_wide.csv",
-            "res_wide.csv", "quality_long.csv", "events.csv", "logs.csv", "cap_offsets.csv",
-            "volt_vss_wide.csv", "volt_normalized_wide.csv",
-        }
-        assert expected_names.issubset(set(archive.namelist()))
-        domain_rows = {}
-        for name in ("cap_wide.csv", "volt_wide.csv", "res_wide.csv"):
-            rows = list(csv.DictReader(io.StringIO(archive.read(name).decode("utf-8"))))
-            assert len(rows) == 1
-            domain_rows[name] = rows[0]
-        assert domain_rows["cap_wide.csv"]["S1D1"] != ""
-        assert domain_rows["volt_wide.csv"]["S1D1"] == ""
-        assert domain_rows["res_wide.csv"]["S1D1"] == ""
-        assert domain_rows["volt_wide.csv"]["S2D3"] != ""
-        assert domain_rows["cap_wide.csv"]["S2D3"] == ""
+        assert set(archive.namelist()) == {"metadata.json", "frames.csv", "events.jsonl"}
+        rows = list(csv.DictReader(io.StringIO(archive.read("frames.csv").decode("utf-8"))))
+        assert len(rows) == 1
+        assert rows[0]["S1D1"] != "" and rows[0]["S2D3"] != ""
+        assert rows[0]["raw_S1D1"] != ""
+        assert json.loads(rows[0]["rowModes"])[:2] == ["CAP", "VOLT"]
 
 
 def test_mat_h5_derived_voltage_requires_fresh_same_boot_rail(tmp_path: Path):
@@ -340,12 +331,27 @@ def test_mat_h5_derived_voltage_requires_fresh_same_boot_rail(tmp_path: Path):
         assert int(handle["frames/avss_uv"][0]) == -2_500_000
 
 
-def test_xlsx_contains_required_lossless_and_domain_sheets():
-    data, _, _ = export_session_bytes(_payload([_session_frame("MIXED", rows=8, seq=1)]), "xlsx")
+def test_xlsx_contains_one_canonical_table_and_separate_events():
+    from dataclasses import replace
     from openpyxl import load_workbook
-
+    frame = replace(_session_frame("MIXED", rows=8, seq=1), hostReceivedMonotonicNs=1234567890123456789)
+    data, _, _ = export_session_bytes(_payload([frame]), "xlsx")
     workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    assert {
-        "metadata", "frame_metadata", "cap_wide", "volt_wide", "res_wide",
-        "quality_long", "events", "logs", "cap_offsets", "volt_vss_wide", "volt_normalized_wide",
-    }.issubset(set(workbook.sheetnames))
+    try:
+        assert set(workbook.sheetnames) == {"metadata", "frames", "events", "cap_offsets"}
+        table = list(workbook["frames"].iter_rows(values_only=True))
+        assert len(table) == 2
+        assert table[1][table[0].index("hostReceivedMonotonicNs")] == "1234567890123456789"
+    finally:
+        workbook.close()
+
+
+@pytest.mark.parametrize("fmt", ["csv", "xlsx", "zip", "mat", "h5"])
+def test_exact_large_integer_timestamp_roundtrip(fmt, tmp_path):
+    from dataclasses import replace
+    identity = 1234567890123456789
+    frame = replace(_session_frame("CAP", rows=3, seq=1), hostReceivedMonotonicNs=identity)
+    data, _, extension = export_session_bytes(_payload([frame]), fmt)
+    target = tmp_path / f"exact.{extension}"
+    target.write_bytes(data)
+    assert load_session_frames(target)[0].hostReceivedMonotonicNs == identity

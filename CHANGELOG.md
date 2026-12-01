@@ -5,6 +5,17 @@ All notable architectural, protocol, desktop UI, and verification milestones of 
 
 ---
 
+## [Unreleased] — 2026-12-01 — Scientific recording, current-boot rail guard and joint HIL / 科学录制、冷启动轨保护与联合实机验收
+
+- Independent bounded frame and operation-event queues; separate diagnostic log path. Lossless gzip frame archive, streaming full-recording ZIP and compact one-row-per-frame CSV/XLSX/ZIP; compressed HDF5/MAT, exact integer identities and backwards-compatible import.
+- Fixed baseline owner/session matching, zero/clear operation provenance, timestamp-safe replay and separation of imported offline and live history.
+- On non-isolated rail boards, VOLT and VOLT-containing profiles require valid current-session/current-boot rail measurements or explicitly applied external values. Saved DMM values are no longer silently reused; explicit RES calibration requires operator confirmation.
+- Actual headed GUI CAP3 pilot: 2,283 contiguous frames, five operation events; five format round trips and full archive import verified, archive 749,075 B versus 14,967,196 B equivalent raw JSONL.
+- Joint matrix: all 64 configurations completed, 62 strict PASS (32/32 USB and 30/32 BLE), two high-rate BLE RES1/VOLT1 REVIEW with direct aggregate capacity evidence but no exact missing-sequence proof. 375 Python, 87 frontend and 22 Electron replay tests passed; production build passed.
+- 科学测量、操作事件与诊断日志独立通路；全量压缩录制和紧凑导出，修复归零、基线、回放身份与冷启动校准。实机64项均完成规定时长，62项严格通过，BLE高速两项保留容量限制说明，而非判为无损通过。
+
+See [recording and export](docs/scientific-recording-and-export.md) and [full joint validation](docs/joint-hardware-gui-validation-20261201.md). The following historical release notes describe the prior behaviour; the current-boot guard supersedes automatic reuse of saved external rails.
+
 ## [v2.1.1] — 2026-11-27 — Capability-Aware `RAILCFG`, `PROTO` Log Classifier Fix & 10-Minute Hardware Stability / 能力感知外部轨校准、日志分类修复与 10 分钟实机稳定性验证
 
 ### English Summary

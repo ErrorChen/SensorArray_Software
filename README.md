@@ -160,6 +160,10 @@ To run the Python backend standalone (e.g. for API debugging):
 
 ---
 
+### Scientific recording and compact export / 科学记录与紧凑导出
+
+Measurements, operation events and diagnostic logs use separate paths. For long runs, finalise lossless recording and use **Export complete recording (ZIP)**; the regular File export covers only retained history. See [recording and export format / 科学记录与导出规范](docs/scientific-recording-and-export.md). See [joint hardware and real-GUI validation, 30 Nov–1 Dec 2026](docs/joint-hardware-gui-validation-20261201.md) for all 64 completed configurations, 62 strict independent passes, the two high-rate BLE capacity-related REVIEW windows and the actual import/export, cold-start and reconnect evidence.
+
 ### 5. Key REST & WebSocket Endpoints
 
 | Method & Path | Purpose |
@@ -168,10 +172,11 @@ To run the Python backend standalone (e.g. for API debugging):
 | `GET /api/status` | Full authoritative snapshot (connection, measurement, rowProfile, matrix, telemetry, colourRanges) |
 | `WS  /ws/stream` | Real-time snapshot & history stream |
 | `POST /api/rows` | Request active physical row count (`1..8`) |
-| `GET / POST /api/measurement/mode` | Query or issue global `MODE=CAP\|VOLT\|RES` transaction (auto-chains `RAILCFG` first when `railMonitor=unavailable` and external rails are supplied) |
+| `GET / POST /api/measurement/mode` | Query or issue global `MODE=CAP\|VOLT\|RES` transaction (requires current-boot rail evidence on non-isolated boards; may chain explicitly supplied external rails) |
 | `GET / POST /api/measurement/row-modes` | Query or issue atomic 8-row `ROWMODES=<8 chars>` transaction (`{"modes": [...]}`) |
 | `POST /api/measurement/rail` | Apply external `RAILCFG=<AVDD_uV>,<AVSS_uV>` calibration outside `VOLT` (for `railMonitor=unavailable` boards) |
-| `POST /api/export/session` | Export Session Schema V3 (`csv`, `xlsx`, `mat`, `h5`, or mixed `zip`) |
+| `GET /api/export/session` | Export bounded history in compact V3 (`csv`, `xlsx`, `mat`, `h5`, `zip`) |
+| `GET /api/export/recording` | Stream a clean finalised full-recording ZIP, including separate events |
 | `POST /api/import/session` | Import saved session file into offline inspection / Replay |
 
 ---
@@ -307,8 +312,8 @@ SensorArray_Software/
 - **固件字节权威性**：对齐固件仓库 [`SensorArray`](https://github.com/ErrorChen/SensorArray) 提交 `8045e9e9ec9599533c52c15dfcb6002f79fd15f1`（`M/MR/K` 混合帧、短键身份 `rgen/rrid/pgen/prid`、行级独立掩码与反射 CRC-32）。
 - **严格命令事务状态机**：`MACK` 与 `RMACK` 仅代表固件已入队接收（`accepted`），绝不提前修改已生效模式；仅当收到匹配请求 ID 的 `MAPP` 或 `RMAPP` 时才切换世代（`generation`）与帧边界序号（`seq`）。数据帧绝不充当事务完成信号，错误码 `Xhh` 绝不静默归零。
 - **物理单图多色域热力图**：热力图严格渲染 `S1..S(frame.rows)`（`ROWS=1..8`，无幽灵行）；混合模式下保持单一物理 `N×8` 矩阵，由后端分别提供 `cap_absolute`、`cap_delta`、`voltage`、`resistance` 独立权威色标，单点正电阻自动高于中性色中点而非显示白色，模式切换时历史趋势曲线自动插入断点以防跨单位连线。
-- **只读内部轨与断连保活电池遥测**：常规电压/混合流程不发送 `RAILCFG`，只读展示固件内部监测的 `AVDD - AVSS` 跨度与新鲜度；电池遥测分离维护 `latest`（最新采样尝试）与 `lastGood`（最近有效电压），单次采样超时或同设备短暂重连保留上次有效电压并标注 `stale`/原因，更换板卡身份时自动清空隔离。
-- **高帧率采集与 UI 渲染解耦**：后端异步科学录制器与有界日志磁盘缓存独立于前端 `requestAnimationFrame` 渲染帧率，确保高吞吐无丢包落盘。
+- **只读内部轨与断连保活电池遥测**：隔离监测板只读展示供电轨；非隔离板进入 VOLT 前须有当前启动的有效轨或明确外部校准，不自动复用旧值。界面展示固件监测的 `AVDD - AVSS` 跨度与新鲜度；电池遥测分离维护 `latest`（最新采样尝试）与 `lastGood`（最近有效电压），单次采样超时或同设备短暂重连保留上次有效电压并标注 `stale`/原因，更换板卡身份时自动清空隔离。
+- **高帧率采集与 UI 渲染解耦**：后端异步科学录制器与有界日志磁盘缓存独立于前端 `requestAnimationFrame` 渲染帧率，避免 UI 渲染影响科学落盘；BLE 传输容量限制与录制丢失独立报告。
 
 ---
 

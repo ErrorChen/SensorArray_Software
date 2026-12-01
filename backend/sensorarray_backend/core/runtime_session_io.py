@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import itertools
+from dataclasses import replace
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,13 +28,13 @@ from sensorarray_backend.core.session_data import (
 from sensorarray_backend.core.snapshot import snapshot_payload
 
 from .runtime_display import _validate_offsets_matrix
+from sensorarray_backend.core.session_data.recording_archive import is_recording_archive, iter_recording_archive, archive_events
 
 
 class RuntimeSessionIoMixin:
     def export_session_payload(self) -> dict[str, Any]:
         snap = snapshot_payload(self)
         history = self._history_export_frames()
-        logs = self.rawLogs.snapshot(show_data=True, limit=self.rawLogs.maxLines)
         session_id = self.recorder.sessionId or self._exportSessionId
         for frame in history:
             if not frame.get("sessionId"):
@@ -43,6 +45,9 @@ class RuntimeSessionIoMixin:
                 "schemaVersion": 3,
                 "sessionId": session_id,
                 "exportedAt": datetime.now(timezone.utc).isoformat(),
+                "scope": "rolling_history",
+                "historyFrameCount": len(history),
+                "historyCapacity": self.matrixStore.history.capacity,
                 "sourceTransport": snap["connection"]["mode"],
                 "device": snap["connection"]["deviceLabel"],
                 "frameSeq": snap["frame"]["seq"],
@@ -59,8 +64,8 @@ class RuntimeSessionIoMixin:
             "selection": snap["selection"],
             "history": history_payload(self, latest_n=self.matrixStore.history.capacity),
             "historyFrames": history,
-            "rawLogs": logs["rows"],
-            "events": list(self.deviceInfo.get("lifecycleEvents") or []),
+            "rawLogs": [],
+            "events": [*list(self.deviceInfo.get("lifecycleEvents") or []), *list(self.displayOperationEvents)],
             "parsedStatus": [],
             "diagnostics": snap["diagnostics"],
         }
@@ -68,10 +73,21 @@ class RuntimeSessionIoMixin:
     def export_session_file(self, fmt: str) -> tuple[bytes, str, str]:
         return export_session_bytes(self.export_session_payload(), fmt)
 
+    def _leave_imported_session(self) -> None:
+        if self._importedSessionActive:
+            with self._lock:
+                self.matrixStore.clear()
+                self.matrixStore.reset_session()
+                self.displayOperationEvents.clear()
+                self._importedSessionActive = False
+
     def import_session_file(self, path: str) -> dict[str, Any]:
-        frames = load_session_frames(path)
-        if not frames:
+        source = Path(path)
+        frames = iter(iter_recording_archive(source) if is_recording_archive(source) else load_session_frames(path))
+        first = next(frames, None)
+        if first is None:
             raise ValueError("session contains no measurement frames")
+        imported_events = archive_events(source)
         # Import is an offline replay boundary, not a live command response.
         # Disconnect and reset every session-scoped state machine atomically so
         # a pending MACK/RAIL/ROWS transaction cannot leave the imported matrix
@@ -81,9 +97,12 @@ class RuntimeSessionIoMixin:
         self.registry.reset_session()
         self.commands.reset_session(import_session_generation)
         self.telemetry.reset()
+        self.matrixStore.clear()
         self.matrixStore.reset_session()
+        self.displayOperationEvents.clear()
+        self._importedSessionActive = True
         imported_frames = 0
-        for frame in frames:
+        for frame in itertools.chain((first,), frames):
             # Re-enter imported data through the exact current ASCII parser so
             # import and Replay exercise the same C/V/R, mask, Xhh, PGA and
             # CRC semantics as live transports.  The exported mode is an
@@ -107,6 +126,9 @@ class RuntimeSessionIoMixin:
             if len(parsed_frames) != 1:
                 raise ValueError(f"session frame {frame.seq} did not produce exactly one valid measurement frame")
             parsed = parsed_frames[0]
+            # Parser timeouts use the current monotonic clock. Preserve the
+            # original acquisition clocks only after validating the wire.
+            parsed = replace(parsed, receivedMonotonicNs=frame.hostReceivedMonotonicNs if frame.hostReceivedMonotonicNs is not None else parsed.receivedMonotonicNs, receivedTime=frame.hostWallTime if frame.hostWallTime is not None else parsed.receivedTime)
             parsed_mode = (
                 "MIXED"
                 if isinstance(parsed, MixedMeasurementFrame)
@@ -206,6 +228,8 @@ class RuntimeSessionIoMixin:
                 )
             self._handle_event(parsed)
             imported_frames += 1
+        self.displayOperationEvents.clear()
+        self.displayOperationEvents.extend(imported_events[-4096:])
         self.selectedMode = "replay"
         self.replayPath = str(Path(path))
         self._host_log("Replay", "info", f"Imported session data: {Path(path).name}")
@@ -213,8 +237,9 @@ class RuntimeSessionIoMixin:
             "ok": True,
             "path": str(Path(path)),
             "frames": imported_frames,
-            "rows": frames[-1].rows,
-            "measurementMode": frames[-1].mode,
+            "rows": frame.rows,
+            "measurementMode": frame.mode,
+            "operationEvents": len(imported_events),
         }
 
     def _history_export_frames(self) -> list[dict[str, Any]]:

@@ -76,7 +76,7 @@ The Python suite must cover at least:
 - row-profile requested -> accepted -> applied state;
 - wrong-ID/profile RMAPP rejection, RMERR revert/error, and timeout;
 - data-frame observation never completing a pending MODE or ROWMODES request;
-- normal `MODE=VOLT` emitting no `RAILCFG` when internal rail monitoring is supported or no external rails are supplied, and chaining `RAILCFG` → `MODE=VOLT` when `railMonitor=unavailable` with valid external rails;
+- normal `MODE=VOLT` emitting no `RAILCFG` when an isolated internal monitor is supported or same-boot rail evidence is valid; cold non-isolated requests are rejected unless explicitly calibrated; paired external values supplied in the current API request may chain `RAILCFG` → `MODE=VOLT`;
 - a VOLT-containing row profile emitting only `ROWMODES=...` (or chaining `RAILCFG` → `ROWMODES=...` when `railMonitor=unavailable` with valid external rails);
 
 ### Frame parsers and stores
@@ -215,10 +215,11 @@ Record at minimum:
   breadcrumbs, and screenshot paths;
 - separate result for each evidence class.
 
-The production VOLT flow has no AVDD/AVSS entry or automatic `RAILCFG`. The
-firmware internal monitor must acquire the rail span, and the UI must display
-that typed span read-only. Absence of rail telemetry is an explicit rail
-failure/blocker, not a reason to invent values.
+For an isolated-monitor board the production VOLT path is read-only rail
+telemetry. On a non-isolated board, verify the current-boot guard blocks a
+cold VOLT request without changing firmware configuration. Explicitly confirm
+RES excitation only if the attached sensors permit it, or apply freshly
+measured external rails. Never invent a rail value or reuse a saved value.
 
 ## Serial GUI acceptance
 
@@ -299,9 +300,11 @@ Apply `RVVCCVVR`, then `CRVCRVCR`, each as one GUI action. Require:
 
 ### Rail and battery
 
-From a fresh boot, confirm no rail input controls. Set all VOLT or apply a
-profile containing VOLT, observe no host `RAILCFG`, and verify the firmware
-internal `AVDD - AVSS` span is shown with correct fresh/stale/source state.
+From a fresh boot, follow the capability-dependent rail path above. For
+non-isolated boards verify that VOLT and VOLT-containing profiles are gated
+until valid current-boot rail evidence or explicit external calibration. For
+isolated-monitor boards verify read-only rail controls and no host
+`RAILCFG`. Check the displayed span and freshness/source.
 
 Wait for one fresh battery value, then observe a stale/invalid attempt. The
 voltage must remain visible as last known with the failure reason and must
@@ -410,3 +413,7 @@ After validation, close Electron, sidecars, development servers, and live
 connections. Preserve screenshots and minimal failure evidence. The final
 report must list each gate as PASS, FAIL, BLOCKED, or NOT RUN, with Replay and
 hardware results in separate rows.
+
+## Latest joint acceptance (2026-12-01)
+
+See [complete 64-configuration report](joint-hardware-gui-validation-20261201.md): 62 strict PASS, two BLE high-rate REVIEW, 375 Python / 87 frontend / 22 replay GUI tests passed, production build succeeded. Actual GUI recording/export/import and zero reconstruction are separately covered in [scientific recording and export](scientific-recording-and-export.md). Prior results above retain their original firmware and software scope.

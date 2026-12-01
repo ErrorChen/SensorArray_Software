@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from sensorarray_app.constants import BASELINE_DURATION_SECONDS, BASELINE_EPSILON_PF, BASELINE_MIN_SAMPLES
-from sensorarray_app.domain.models import CapacitanceFrame
+from sensorarray_app.domain.models import CapacitanceFrame, MixedMeasurementFrame
 
 
 @dataclass
@@ -32,6 +32,11 @@ class BaselineSession:
     circuitOffsetPf: float
     startMonotonicNs: int
     userOffsetsPf: np.ndarray | None = None
+    ownerToken: str = ""
+    connectionGeneration: int = 0
+    bootId: int | None = None
+    firmwareSession: str = ""
+    configRevision: int | None = None
     durationSeconds: float = BASELINE_DURATION_SECONDS
     minSamples: int = BASELINE_MIN_SAMPLES
     epsilonPf: float = BASELINE_EPSILON_PF
@@ -107,15 +112,22 @@ class BaselineSession:
             endMonotonicNs=self.endMonotonicNs,
         )
 
-    def _frame_matches(self, frame: CapacitanceFrame) -> bool:
+    def matches_epoch(self, frame: CapacitanceFrame | MixedMeasurementFrame) -> bool:
+        identity = frame.identity
         return (
             frame.sessionGeneration == self.sessionGeneration
             and frame.sourceTransport == self.transport
-            and (not self.deviceId or frame.deviceId == self.deviceId)
+            and (not self.ownerToken or frame.ownerToken == self.ownerToken)
+            and (not self.connectionGeneration or frame.connectionGeneration == self.connectionGeneration)
+            and (self.bootId is None or frame.bootId == self.bootId)
+            and (not self.firmwareSession or (identity is not None and identity.session == self.firmwareSession))
+            and (self.configRevision is None or (identity is not None and identity.revision == self.configRevision))
+            and (not self.deviceId or not self.ownerToken and frame.deviceId == self.deviceId)
             and frame.rows == self.activeRows
-            and frame.generation == self.firmwareGeneration
-            and frame.requestId == self.requestId
         )
+
+    def _frame_matches(self, frame: CapacitanceFrame) -> bool:
+        return self.matches_epoch(frame) and frame.generation == self.firmwareGeneration and frame.requestId == self.requestId
 
 
 def delta_percent(frame_values_pf: np.ndarray, baseline: BaselineResult) -> np.ndarray:

@@ -75,6 +75,7 @@ class SensorArrayRuntime(RuntimeLifecycleEventMixin, RuntimeBaselineAndFramesMix
         self._lastConnectionGeneration = 0
         self._lastBootstrapEpoch: tuple[str, int, int, str] | None = None
         self.ui = UiModel()
+        self.displayOperationEvents: deque[dict[str, Any]] = deque(maxlen=4096)
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run_parser, name="SensorArrayParserWorker", daemon=True)

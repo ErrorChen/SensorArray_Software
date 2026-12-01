@@ -45,6 +45,7 @@ contextBridge.exposeInMainWorld("sensorarrayDesktop", {
   },
   chooseSessionExportPath: (defaultName: string) => ipcRenderer.invoke("dialog:chooseSessionExportPath", defaultName),
   saveExportedSession: (defaultName: string, data: ArrayBuffer | Uint8Array | string) => ipcRenderer.invoke("dialog:saveExportedSession", defaultName, data),
+  exportScientificRecording: () => ipcRenderer.invoke("file:exportRecording"),
   writeBinaryFile: (path: string, data: ArrayBuffer | Uint8Array | string) => ipcRenderer.invoke("file:writeBinary", path, data),
   saveSetupProfile: (defaultName: string, data: string) => ipcRenderer.invoke("dialog:saveSetupProfile", defaultName, data),
   captureScreenshot: () => ipcRenderer.invoke("screenshot:capture")

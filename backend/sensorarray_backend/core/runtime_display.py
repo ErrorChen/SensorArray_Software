@@ -43,6 +43,8 @@ class RuntimeDisplayOffsetsMixin:
                 self.ui.circuitOffsetPf = offset
                 self.registry.cap.circuit_offset_pf = offset
                 self.invalidate_baseline("circuit offset changed")
+        if any(key in payload for key in ("displayMode", "circuitOffsetPf", "voltageReference")):
+            self.record_display_operation("DISPLAY_SETTINGS")
         return self.display_payload()
 
     def set_display_mode(self, mode: str) -> None:
@@ -67,6 +69,7 @@ class RuntimeDisplayOffsetsMixin:
             self.cancel_baseline()
         else:
             raise ValueError("baseline action must be capture, reset, or cancel")
+        self.record_display_operation("BASELINE_ACTION", action=action)
         return self.baseline_payload()
 
     def current_selection_payload(self, active_rows: int | None = None) -> dict[str, Any]:
@@ -129,12 +132,12 @@ class RuntimeDisplayOffsetsMixin:
         row_index, col_index = _cell_indices(row, col)
         offsets = self.user_offsets_array()
         offsets[row_index, col_index] = _finite_float(offset_pf, "offsetPf")
-        self._commit_offsets(offsets, "cell offset changed")
+        self._commit_offsets(offsets, "cell offset changed", "OFFSET_SET_CELL", row=row, col=col)
         return self.get_offsets_payload()
 
     def set_offsets_bulk(self, offsets_pf: list[list[float]]) -> dict[str, Any]:
         offsets = _validate_offsets_matrix(offsets_pf)
-        self._commit_offsets(offsets, "cell offset changed")
+        self._commit_offsets(offsets, "cell offset changed", "OFFSET_SET_BULK")
         return self.get_offsets_payload()
 
     def clear_offsets(self, scope: str, row: int | None = None, col: int | None = None) -> dict[str, Any]:
@@ -152,7 +155,7 @@ class RuntimeDisplayOffsetsMixin:
                 raise ValueError("row and col are required for cell scope")
             row_index, col_index = _cell_indices(row, col)
             offsets[row_index, col_index] = 0.0
-        self._commit_offsets(offsets, "cell offset changed")
+        self._commit_offsets(offsets, "cell offset changed", "OFFSET_CLEAR", scope=scope, row=row, col=col)
         return self.get_offsets_payload()
 
     def zero_current_offsets(self, scope: str, row: int | None = None, col: int | None = None) -> dict[str, Any]:
@@ -198,19 +201,21 @@ class RuntimeDisplayOffsetsMixin:
                 raise ValueError("selected cell has no valid current value")
             offsets[row_index, col_index] = corrected[row_index, col_index]
             changed = 1
-        self._commit_offsets(offsets, "cell offset changed")
+        self._commit_offsets(offsets, "cell offset changed", "OFFSET_ZERO", scope=normalized_scope, row=row, col=col, sampledFrameSeq=snapshot.seq, changedCells=changed)
         payload = self.get_offsets_payload()
         payload["changedCells"] = changed
         return payload
 
-    def _commit_offsets(self, offsets: np.ndarray, reason: str) -> None:
-        current = self.user_offsets_array()
-        if np.array_equal(current, offsets):
-            return
-        self.ui.userOffsetsPf = [[float(value) for value in row] for row in offsets.reshape(8, 8)]
-        if self.ui.baseline is not None or self._baseline_session is not None:
-            self.invalidate_baseline(reason)
-            self._host_log("Display", "warning", f"Baseline invalid: {reason}")
+    def _commit_offsets(self, offsets: np.ndarray, reason: str, kind: str, **detail: object) -> None:
+        with self._lock:
+            current = self.user_offsets_array()
+            changed = not np.array_equal(current, offsets)
+            if changed:
+                self.ui.userOffsetsPf = [[float(value) for value in row] for row in offsets.reshape(8, 8)]
+                if self.ui.baseline is not None or self._baseline_session is not None:
+                    self.invalidate_baseline(reason)
+                    self._host_log("Display", "warning", f"Baseline invalid: {reason}")
+            self.record_display_operation(kind, previousOffsetsPf=current.reshape(8, 8).tolist(), changed=changed, **detail)
 
     def _voltage_colour_domain(self) -> str:
         ref = str(getattr(self.ui, "voltageReference", "ground") or "ground").strip().lower()

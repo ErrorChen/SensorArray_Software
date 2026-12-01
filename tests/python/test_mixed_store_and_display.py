@@ -328,3 +328,41 @@ def test_zero_current_offsets_in_mixed_frame_updates_only_active_cap_cells():
     assert np.count_nonzero(offsets[5:, :]) == 0
     with pytest.raises(ValueError, match="not an active capacitance row"):
         runtime.zero_current_offsets("row", row=1)
+
+
+def test_recorded_zero_clear_are_separate_timestamped_events_and_archive_roundtrips(tmp_path):
+    import gzip
+    import json
+    from sensorarray_backend.core.session_data.recording_archive import write_recording_archive, archive_events, iter_recording_archive
+    runtime = BackendRuntime(AppConfiguration())
+    runtime.matrixStore.apply_row_modes(PROFILE, 11, 62, 100)
+    first = mixed_frame(101, cap_value=6.3)
+    assert runtime.matrixStore.add_mixed(first)
+    recording = runtime.start_scientific_recording(str(tmp_path))["recording"]
+    runtime._record_scientific_frame(first)
+    runtime.zero_current_offsets("all")
+    second = mixed_frame(102, cap_value=6.4)
+    assert runtime.matrixStore.add_mixed(second)
+    runtime._record_scientific_frame(second)
+    runtime.clear_offsets("all")
+    final = runtime.stop_scientific_recording()["recording"]
+    assert final["receivedFrames"] == final["writtenFrames"] == 2
+    assert final["writtenEvents"] >= 3 and final["droppedEvents"] == 0
+    directory = Path(recording["directory"])
+    with gzip.open(directory / "frames.jsonl.gz", "rt") as handle:
+        raw = [json.loads(line) for line in handle]
+    assert [row["seq"] for row in raw] == [101, 102]
+    assert all("offsetsPf" not in row for row in raw)
+    archive = tmp_path / "complete.zip"
+    write_recording_archive(directory, archive)
+    events = archive_events(archive)
+    zero = next(event for event in events if event["kind"] == "OFFSET_ZERO")
+    clear = next(event for event in events if event["kind"] == "OFFSET_CLEAR")
+    assert zero["afterFrameSeq"] == 101 and zero["sampledFrameSeq"] == 101
+    assert zero["offsetsPf"][3][0] == pytest.approx(6.3)
+    assert clear["afterFrameSeq"] == 102 and clear["offsetsPf"][3][0] == 0
+    assert zero["hostMonotonicNs"] < clear["hostMonotonicNs"]
+    frames = list(iter_recording_archive(archive))
+    assert [frame.seq for frame in frames] == [101, 102]
+    assert frames[1].physical_values()[24] == pytest.approx(6.4)
+    assert (frames[1].physical_values()[24] - zero["offsetsPf"][3][0]) == pytest.approx(0.1)

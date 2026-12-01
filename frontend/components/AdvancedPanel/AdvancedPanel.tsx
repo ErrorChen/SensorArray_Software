@@ -89,7 +89,9 @@ export function AdvancedPanel({ client, snapshot, setupProfile, runtimeDirectory
           {recording?.state ?? "NOT_RECORDING"} · received {recording?.receivedFrames ?? 0} · written {recording?.writtenFrames ?? 0}
           {` · queue ${recording?.queueDepth ?? 0} · dropped ${recording?.droppedFrames ?? 0}`}
         </div>
-        {recording?.error ? <div className="inlineError compactMessage">{recording.error}</div> : null}
+        <div className="scanState">Operations/events · written {recording?.writtenEvents ?? 0} · queue {recording?.eventQueueDepth ?? 0} · dropped {recording?.droppedEvents ?? 0}</div>
+        {recording?.eventError ? <div className="inlineError compactMessage">{recording.eventError}</div> : null}
+        {recording?.error && recording.error !== recording.eventError ? <div className="inlineError compactMessage">{recording.error}</div> : null}
         <button
           disabled={!client || busy !== null || recording?.state === "FINALIZING"}
           onClick={() => void run(recordingActive ? "Stop recording" : "Start recording", (activeClient) =>
@@ -99,6 +101,13 @@ export function AdvancedPanel({ client, snapshot, setupProfile, runtimeDirectory
           )}
         >
           {recordingActive ? "Stop & finalise" : "Start lossless recording"}
+        </button>
+        <button disabled={recordingActive || !recording?.directory || !window.sensorarrayDesktop?.exportScientificRecording} onClick={() => void (async () => {
+          const result = await window.sensorarrayDesktop?.exportScientificRecording?.();
+          if (result?.ok) onNotice(`Exported complete scientific recording: ${result.path}`);
+          else if (result && !result.canceled) onError(result.error || "Recording export failed");
+        })()}>
+          Export complete recording (ZIP)
         </button>
       </div>
       <div className="controlGroup advancedGroup">

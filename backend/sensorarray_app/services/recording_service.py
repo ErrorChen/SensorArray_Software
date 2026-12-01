@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import gzip
 import math
 import queue
 import threading
@@ -81,10 +82,13 @@ class _RecordingContext:
     directory: Path
     queue: queue.Queue[tuple[str, dict[str, Any]] | None]
     startedAt: str
+    eventQueue: queue.Queue[tuple[str, dict[str, Any]] | None] = field(default_factory=lambda: queue.Queue(maxsize=1024))
     customMetadata: dict[str, Any] = field(default_factory=dict)
     receivedFrames: int = 0
     writtenFrames: int = 0
     writtenEvents: int = 0
+    droppedEvents: int = 0
+    eventError: str = ""
     droppedFrames: int = 0
     pendingGapCount: int = 0
     pendingGapFirstSeq: int | None = None
@@ -102,6 +106,7 @@ class ScientificRecorder:
         self.queueSize = max(64, int(queue_size))
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
+        self._event_thread: threading.Thread | None = None
         self._context: _RecordingContext | None = None
         self.state = "NOT_RECORDING"
         # Preserve top-level last-known fields for snapshot/metrics compatibility.
@@ -119,7 +124,7 @@ class ScientificRecorder:
         with self._lock:
             if self.state in {"RECORDING", "FINALIZING"}:
                 raise RuntimeError("scientific recording is already active")
-            if self._thread is not None and self._thread.is_alive():
+            if any(t is not None and t.is_alive() for t in (self._thread, self._event_thread)):
                 raise RuntimeError("previous recording writer thread is still shutting down")
             target = Path(directory).expanduser()
             session_id = str(uuid.uuid4())
@@ -155,6 +160,9 @@ class ScientificRecorder:
                     "sessionId": session_id,
                     "startedAt": started_at,
                     "clean": False,
+                    "framesFile": "frames.jsonl.gz",
+                    "eventsFile": "events.jsonl",
+                    "frameCompression": "gzip",
                 },
             )
             self.state = "RECORDING"
@@ -164,6 +172,8 @@ class ScientificRecorder:
                 name="SensorArrayScientificRecorder",
                 daemon=True,
             )
+            self._event_thread = threading.Thread(target=self._run_events, args=(ctx,), name="SensorArrayScientificEvents", daemon=True)
+            self._event_thread.start()
             self._thread.start()
             return self.snapshot()
 
@@ -186,9 +196,8 @@ class ScientificRecorder:
                 configured_row_profile=configured_row_profile,
                 rail=rail,
             )
-            if ctx.pendingGapCount and not self._flush_pending_gap_nowait(ctx):
-                self._note_frame_drop(ctx, payload)
-                return False
+            if ctx.pendingGapCount:
+                self._flush_pending_gap_nowait(ctx)
             try:
                 ctx.queue.put_nowait(("frame", payload))
                 return True
@@ -201,11 +210,8 @@ class ScientificRecorder:
             ctx = self._context
             if self.state != "RECORDING" or ctx is None:
                 return False
-            if ctx.pendingGapCount and not self._flush_pending_gap_nowait(ctx):
-                ctx.error = "recording queue full while writing lifecycle event after a frame gap"
-                self.error = ctx.error
-                self.state = "ERROR"
-                return False
+            if ctx.pendingGapCount:
+                self._flush_pending_gap_nowait(ctx)
             payload = {
                 "schemaVersion": SESSION_SCHEMA_VERSION,
                 "sessionId": ctx.sessionId,
@@ -215,12 +221,11 @@ class ScientificRecorder:
                 **dict(details or {}),
             }
             try:
-                ctx.queue.put_nowait(("event", payload))
+                ctx.eventQueue.put_nowait(("event", payload))
                 return True
             except queue.Full:
-                ctx.error = "recording queue full while writing lifecycle event"
-                self.error = ctx.error
-                self.state = "ERROR"
+                ctx.droppedEvents += 1
+                ctx.eventError = "event queue full; scientific data path remains active"
                 return False
 
     def stop(self, timeout: float = 10.0) -> dict[str, Any]:
@@ -234,7 +239,7 @@ class ScientificRecorder:
             pending_gap = self._pending_gap_payload(ctx)
         if pending_gap is not None:
             try:
-                ctx.queue.put(("event", pending_gap), timeout=2.0)
+                ctx.eventQueue.put(("event", pending_gap), timeout=2.0)
                 with self._lock:
                     self._clear_pending_gap(ctx)
             except queue.Full:
@@ -245,6 +250,7 @@ class ScientificRecorder:
                 return self.snapshot()
         try:
             ctx.queue.put(None, timeout=2.0)
+            ctx.eventQueue.put(None, timeout=2.0)
         except queue.Full:
             with self._lock:
                 self.state = "ERROR"
@@ -252,14 +258,17 @@ class ScientificRecorder:
                 self.error = ctx.error
             return self.snapshot()
         thread = self._thread
-        if thread is not None:
-            thread.join(timeout=max(0.1, float(timeout)))
+        event_thread = self._event_thread
+        for worker in (thread, event_thread):
+            if worker is not None:
+                worker.join(timeout=max(0.1, float(timeout)))
         with self._lock:
-            if thread is not None and thread.is_alive():
+            if any(worker is not None and worker.is_alive() for worker in (thread, event_thread)):
                 self.state = "ERROR"
                 ctx.error = "recording writer did not stop before timeout"
-            elif ctx.error:
+            elif ctx.error or ctx.eventError:
                 self.state = "ERROR"
+                ctx.error = ctx.error or ctx.eventError
             else:
                 self.state = "NOT_RECORDING"
             self.error = ctx.error
@@ -281,6 +290,9 @@ class ScientificRecorder:
                 "writtenEvents": ctx.writtenEvents if ctx else self.writtenEvents,
                 "queueDepth": ctx.queue.qsize() if ctx else 0,
                 "queueCapacity": self.queueSize,
+                "eventQueueDepth": ctx.eventQueue.qsize() if ctx else 0,
+                "droppedEvents": ctx.droppedEvents if ctx else 0,
+                "eventError": ctx.eventError if ctx else "",
                 "droppedFrames": ctx.droppedFrames if ctx else self.droppedFrames,
                 "pendingGapFrames": ctx.pendingGapCount if ctx else 0,
                 "error": ctx.error if ctx else self.error,
@@ -301,30 +313,23 @@ class ScientificRecorder:
         if ctx is None:
             return
         try:
-            with (ctx.directory / "frames.jsonl").open("a", encoding="utf-8", newline="\n") as frames_handle, (
-                ctx.directory / "events.jsonl"
-            ).open("a", encoding="utf-8", newline="\n") as events_handle:
+            with gzip.open(ctx.directory / "frames.jsonl.gz", "at", compresslevel=3, encoding="utf-8", newline="\n") as frames_handle:
                 while True:
                     item = ctx.queue.get()
                     try:
                         if item is None:
                             frames_handle.flush()
-                            events_handle.flush()
                             return
                         kind, payload = item
-                        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-                        if kind == "frame":
-                            frames_handle.write(encoded)
-                            ctx.writtenFrames += 1
-                            with self._lock:
-                                if self._context is ctx:
-                                    self.writtenFrames = ctx.writtenFrames
-                        else:
-                            events_handle.write(encoded)
-                            ctx.writtenEvents += 1
-                            with self._lock:
-                                if self._context is ctx:
-                                    self.writtenEvents = ctx.writtenEvents
+                        if kind != "frame":
+                            raise RuntimeError("non-frame on scientific data queue")
+                        frames_handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
+                        ctx.writtenFrames += 1
+                        if ctx.writtenFrames % 256 == 0:
+                            frames_handle.flush()
+                        with self._lock:
+                            if self._context is ctx:
+                                self.writtenFrames = ctx.writtenFrames
                     finally:
                         ctx.queue.task_done()
         except Exception as exc:  # pragma: no cover - exercised with I/O fault injection
@@ -333,6 +338,29 @@ class ScientificRecorder:
                 if self._context is ctx:
                     self.error = ctx.error
                     self.state = "ERROR"
+
+    def _run_events(self, ctx: _RecordingContext) -> None:
+        try:
+            with (ctx.directory / "events.jsonl").open("a", encoding="utf-8", newline="\n") as handle:
+                while True:
+                    item = ctx.eventQueue.get()
+                    try:
+                        if item is None:
+                            return
+                        kind, payload = item
+                        if kind != "event":
+                            raise RuntimeError("non-event on operation event queue")
+                        handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
+                        handle.flush()
+                        with self._lock:
+                            ctx.writtenEvents += 1
+                            if self._context is ctx:
+                                self.writtenEvents = ctx.writtenEvents
+                    finally:
+                        ctx.eventQueue.task_done()
+        except Exception as exc:
+            with self._lock:
+                ctx.eventError = str(exc)
 
     def _finalize_metadata(self, ctx: _RecordingContext, *, clean: bool) -> None:
         _write_json(
@@ -344,6 +372,11 @@ class ScientificRecorder:
                 "startedAt": ctx.startedAt,
                 "finishedAt": ctx.finishedAt,
                 "clean": bool(clean),
+                "framesFile": "frames.jsonl.gz",
+                "eventsFile": "events.jsonl",
+                "frameCompression": "gzip",
+                "droppedEvents": ctx.droppedEvents,
+                "eventError": ctx.eventError,
                 "receivedFrames": ctx.receivedFrames,
                 "writtenFrames": ctx.writtenFrames,
                 "writtenEvents": ctx.writtenEvents,
@@ -385,7 +418,7 @@ class ScientificRecorder:
         if payload is None:
             return True
         try:
-            ctx.queue.put_nowait(("event", payload))
+            ctx.eventQueue.put_nowait(("event", payload))
         except queue.Full:
             return False
         self._clear_pending_gap(ctx)

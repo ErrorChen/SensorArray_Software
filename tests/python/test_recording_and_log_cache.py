@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import gzip
 import os
 from pathlib import Path
 import threading
@@ -140,7 +141,7 @@ def test_scientific_recorder_writes_frames_events_and_clean_metadata(tmp_path: P
     assert final["writtenEvents"] == 1
     assert final["droppedFrames"] == 0
     metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
-    frame = json.loads((directory / "frames.jsonl").read_text(encoding="utf-8"))
+    frame = json.loads(gzip.open(directory / "frames.jsonl.gz", "rt", encoding="utf-8").read())
     event = json.loads((directory / "events.jsonl").read_text(encoding="utf-8"))
     assert metadata["clean"] is True
     assert metadata["schemaVersion"] == 3
@@ -178,3 +179,30 @@ def test_scientific_recorder_queue_drop_is_explicit_and_finalized(tmp_path: Path
     assert gap["firstSeq"] == gap["lastSeq"] == frame.seq
     assert gap["bootId"] == 12
     assert gap["connectionGeneration"] == 6
+
+
+def test_event_backpressure_does_not_consume_science_queue_or_drop_frames(tmp_path: Path):
+    recorder = ScientificRecorder(queue_size=64)
+    original = recorder._run_events
+    gate = threading.Event()
+
+    def delayed(ctx):
+        gate.wait(timeout=5)
+        original(ctx)
+
+    recorder._run_events = delayed
+    recorder.start(tmp_path)
+    for index in range(1024):
+        assert recorder.record_event("TEST_OPERATION", {"index": index})
+    assert not recorder.record_event("TEST_OPERATION", {"index": 1024})
+    assert recorder.snapshot()["droppedEvents"] == 1
+    assert recorder.snapshot()["state"] == "RECORDING"
+    assert recorder.record_frame(_voltage_frame())
+    gate.set()
+    result = recorder.stop()
+    assert result["receivedFrames"] == result["writtenFrames"] == 1
+    assert result["droppedFrames"] == 0
+    assert result["writtenEvents"] == 1024
+    assert result["state"] == "ERROR"
+    metadata = json.loads((Path(result["directory"]) / "metadata.json").read_text())
+    assert metadata["clean"] is False and metadata["droppedEvents"] == 1

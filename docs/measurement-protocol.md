@@ -268,17 +268,20 @@ uses typed event plus request ID and expected values, never the tag alone.
 ## Rail telemetry and capability-aware configuration
 
 Normal `MODE=VOLT` sends only `MODE=VOLT`; a profile containing VOLT sends only
-one `ROWMODES=...` whenever firmware owns internal rail monitoring or no
-external DMM calibration values are stored/supplied.
+one `ROWMODES=...` when an isolated internal monitor is available or
+current-boot rail evidence has already been verified.
 
 When firmware advertises `railMonitor=unavailable` in `PROTO`:
 1. On boards without an isolated rail monitor, firmware holds the last valid
    `RES` internal monitor rail across `VOLT` frames (using an estimated nominal
    AVDD/AVSS split) or accepts an explicit external `RAILCFG=<AVDD_uV>,<AVSS_uV>`.
-2. If external AVDD/AVSS values are provided (or already configured in the UI
-   setup profile) and no active external rail is present on the current boot, the
-   backend automatically chains `RAILCFG` (waiting for `RACK`/`RAPP`) before
-   sending `MODE=VOLT` or `ROWMODES=...`.
+2. The host requires a valid rail belonging to the current firmware session and
+   boot, with positive AVDD, negative AVSS and a 3.5–6 V span, or explicit
+   external calibration. If both external values are explicitly supplied in the
+   current API request, the backend may chain `RAILCFG` (waiting for `RACK`/
+   `RAPP`) before the requested mode/profile. It never silently reuses saved
+   external values. Otherwise a cold request is rejected before a mode command
+   is sent; the operator can explicitly confirm RES calibration if permitted.
 3. `POST /api/measurement/rail` remains available for explicit external
    `RAILCFG` application outside `VOLT` mode.
 

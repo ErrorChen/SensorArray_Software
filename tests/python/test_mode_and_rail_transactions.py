@@ -424,7 +424,7 @@ def test_rail_monitor_unavailable_chains_railcfg_before_volt_when_external_rails
     assert runtime.commands.transitionState == "applied"
 
 
-def test_rail_monitor_unavailable_allows_direct_volt_without_external_rail_values() -> None:
+def test_rail_monitor_unavailable_rejects_cold_volt_without_measured_rail() -> None:
     runtime = BackendRuntime(AppConfiguration())
     transport = _CommandTransport()
     runtime.transport.current = transport
@@ -435,9 +435,12 @@ def test_rail_monitor_unavailable_allows_direct_volt_without_external_rail_value
         "caps=config_identity_v1/config_query_v1,legacyGen=tag_domain,railMonitor=unavailable,adcCrc=crc8",
     )
 
-    runtime.request_measurement_mode_api("VOLT")
-    assert transport.commands == ["MODE=VOLT"]
-    assert runtime.commands.transitionState == "requested"
+    with pytest.raises(ValueError, match="current-boot rail calibration"):
+        runtime.request_measurement_mode_api("VOLT")
+    assert transport.commands == []
+    with pytest.raises(ValueError, match="current-boot rail calibration"):
+        runtime.request_row_modes_api(["VOLT"] * 8)
+    assert transport.commands == []
 
 
 def test_rail_monitor_unavailable_chains_railcfg_before_row_modes_with_volt() -> None:
@@ -489,3 +492,24 @@ def test_external_rail_source_is_preserved_across_arl_and_measurement_frames() -
     )
     assert runtime.telemetry.railTelemetry is not None
     assert runtime.telemetry.railTelemetry.source == "external"
+
+
+def test_nonisolated_rail_requires_exact_firmware_session_even_if_boot_number_repeats():
+    from sensorarray_app.domain.config_identity import FirmwareConfigIdentity
+    from sensorarray_app.domain.status_models import RailTelemetry
+    runtime = BackendRuntime(AppConfiguration())
+    runtime.deviceInfo["protocol"] = {"railMonitorCapability": "unavailable"}
+    runtime.commands.arbiter.state.currentAuthority = FirmwareConfigIdentity(
+        sessionId="NEW", bootId=1, revision=3, appliedFrameBoundary=12,
+        modeGeneration=1, modeRequestId=1, rowsGeneration=1, rowsRequestId=1,
+        profileGeneration=1, profileRequestId=1, state="RESISTANCE", mode="RES",
+        rows=1, profile=("RES",) * 8)
+    rail = RailTelemetry(railSpanUv=5_100_000, valid=True, fresh=True, age=0, ageMs=0,
+        source="internal_monitor", reason="ok", timestamp=1.0, avddUv=3_300_000,
+        avssUv=-1_800_000, bootId=1, firmwareSession="OLD")
+    runtime.telemetry.update_rail(rail)
+    assert not runtime._has_current_boot_measured_rail()
+    runtime.telemetry.update_rail(replace(rail, firmwareSession="NEW"))
+    assert runtime._has_current_boot_measured_rail()
+    runtime.telemetry.update_rail(replace(rail, firmwareSession="NEW", valid=False))
+    assert not runtime._has_current_boot_measured_rail()

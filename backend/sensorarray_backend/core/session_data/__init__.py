@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from .recording_archive import is_recording_archive, iter_recording_archive
 from typing import Any
 
 from .coercion import (
@@ -75,5 +76,7 @@ def load_session_frames(path: str | Path) -> list[SessionFrame]:
     if suffix in {"h5", "hdf5"}:
         return _load_h5(source)
     if suffix == "zip":
+        if is_recording_archive(source):
+            return list(iter_recording_archive(source))
         return _load_zip(source)
     raise ValueError("session import format must be csv, xlsx, mat, h5, or zip")

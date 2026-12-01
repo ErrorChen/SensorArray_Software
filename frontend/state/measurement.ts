@@ -333,3 +333,15 @@ function formatNumber(value: number, digits: number): string {
   }
   return value.toFixed(digits);
 }
+
+/** A previously recorded boot or a merely nominal rail must not admit VOLT. */
+export function hasCurrentBootVoltageRail(snapshot: BackendSnapshotPayload | null | undefined): boolean {
+  if (snapshot?.measurement?.rail?.configured) return true;
+  const rail = snapshot?.rail ?? snapshot?.measurement?.railTelemetry;
+  const authority = snapshot?.configAuthority ?? snapshot?.measurement?.configAuthority;
+  return Boolean(rail?.valid && authority?.known && rail.firmwareSession &&
+    rail.firmwareSession === authority.sessionId && rail.bootId != null && rail.bootId === authority.bootId &&
+    typeof rail.avddUv === "number" && rail.avddUv > 0 &&
+    typeof rail.avssUv === "number" && rail.avssUv < 0 &&
+    rail.avddUv - rail.avssUv >= 3_500_000 && rail.avddUv - rail.avssUv <= 6_000_000);
+}

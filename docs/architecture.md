@@ -279,8 +279,11 @@ geometry is cleared or clamped before rendering.
 
 Rail telemetry is typed backend state containing span in uV, validity,
 freshness/age, source, reason, and timestamp. It is read-only in the normal UI.
-The normal global or row-profile VOLT path never emits `RAILCFG`; the retained
-rail transaction is deprecated debug compatibility.
+For an isolated monitor, normal VOLT requests do not emit `RAILCFG`. For
+`railMonitor=unavailable`, the backend guards VOLT and VOLT-containing row
+profiles on verified current-session/current-boot rail evidence or an explicit
+external rail transaction. Persisted external values are not automatically
+reapplied, and the GUI does not silently enter RES excitation.
 
 Battery telemetry is not cached in React. `TelemetryStore` owns:
 
@@ -303,3 +306,7 @@ Setup profiles require `acquisition.rows` in `1..8` and
 no `rowModes`, migration repeats its legacy `measurementMode`, falling back to
 CAP. Legacy `voltageRail` fields remain readable and round-trippable but are
 not displayed or transmitted by the production measurement workflow.
+
+## Scientific storage boundaries
+
+The scientific accepted-frame recorder and operation-event recorder use independent bounded queues; diagnostic logs do not enter either measurement table. The gzip frame archive and event journal preserve physical values, masks and identity. Streaming archive export bypasses renderer IPC materialisation and bounded chart history; compact table exports retain one logical row per frame. Static import replaces offline history, and live reconnect isolates its producer epoch. See [recording and export](scientific-recording-and-export.md).

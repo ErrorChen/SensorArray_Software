@@ -83,3 +83,19 @@ def test_ab50_battery_freshness_comes_from_bs_not_ads_fresh():
     assert telemetry.fresh is False
     assert telemetry.rawFields["fresh"] == "1"
     assert telemetry.reason == "range_error"
+
+
+def test_baseline_binds_producer_epoch_instead_of_usb_display_name():
+    from dataclasses import replace
+    from sensorarray_app.domain.config_identity import FrameIdentity
+    session = BaselineSession(1, "serial", "", 1, 2, 7, "capacitance", 33.0, 1_000_000_000,
+                              ownerToken="serial:owner:1", connectionGeneration=1, bootId=1,
+                              firmwareSession="0123456789ABCDEF", configRevision=42)
+    frame = replace(make_frame(1, 1_100_000_000, [10.0] * 8),
+                    deviceId="serial:303A:4042:serial-number", ownerToken="serial:owner:1",
+                    connectionGeneration=1, bootId=1, identity=FrameIdentity("0123456789ABCDEF", 1, 42))
+    assert session.add_frame(frame)
+    assert not session.add_frame(replace(frame, ownerToken="wrong-owner"))
+    assert not session.add_frame(replace(frame, connectionGeneration=2))
+    assert not session.add_frame(replace(frame, identity=FrameIdentity("0123456789ABCDEF", 1, 43)))
+    assert session.frameCount == 1 and session.rejectedFrameCount == 3
